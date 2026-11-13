@@ -58,6 +58,7 @@ let currentMode = null;
 // ---------- 悬浮窗 ----------
 const ROOT_ID = "realtime-overlay-root";
 let panel = null, rtList = null, rtStatus = null;
+let suppressWordClickUntil = 0;
 let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕时间换算
 
 function formatTime(sec) {
@@ -90,6 +91,99 @@ function makeDraggable(header) {
   header.addEventListener("pointerup", () => { dragging = false; });
 }
 
+function getWordInfo(wordTag) {
+  return wordTag?.__subtitleWord || null;
+}
+
+function clearWordSelection(line) {
+  line?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
+}
+
+function selectWordRange(anchor, target) {
+  const line = anchor?.closest(".rt-line");
+  if (!line || !target || target.closest(".rt-line") !== line) return [];
+  line.closest(".rt-list")?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
+  const words = Array.from(line.querySelectorAll(".rt-word"));
+  const start = words.indexOf(anchor);
+  const end = words.indexOf(target);
+  if (start < 0 || end < 0) return [];
+  const lo = Math.min(start, end);
+  const hi = Math.max(start, end);
+  clearWordSelection(line);
+  const selected = words.slice(lo, hi + 1);
+  selected.forEach((word) => word.classList.add("selected"));
+  return selected;
+}
+
+function queryWordTag(wordTag) {
+  const info = getWordInfo(wordTag);
+  if (!info) return;
+  querySubtitleDatabase(info);
+}
+
+function setupWordSelection(root) {
+  root.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    const anchor = event.target.closest(".rt-word");
+    if (!anchor || !root.contains(anchor)) return;
+
+    const state = {
+      anchor,
+      current: anchor,
+      active: false,
+      moved: false,
+      pointerId: event.pointerId,
+      timer: null,
+      selected: [],
+    };
+    const activate = () => {
+      if (state.active) return;
+      state.active = true;
+      state.selected = selectWordRange(state.anchor, state.current);
+      window.getSelection()?.removeAllRanges();
+    };
+    const updateTarget = (target) => {
+      if (!target || target.closest(".rt-line") !== state.anchor.closest(".rt-line")) return;
+      state.current = target;
+      if (state.active) state.selected = selectWordRange(state.anchor, target);
+    };
+    const onMove = (moveEvent) => {
+      if (moveEvent.pointerId !== state.pointerId) return;
+      const dx = moveEvent.clientX - event.clientX;
+      const dy = moveEvent.clientY - event.clientY;
+      if (!state.active && Math.hypot(dx, dy) > 4) activate();
+      const target = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY)?.closest(".rt-word");
+      updateTarget(target);
+    };
+    const finish = (upEvent) => {
+      if (upEvent.pointerId !== state.pointerId) return;
+      clearTimeout(state.timer);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (!state.active) return;
+      upEvent.preventDefault();
+      upEvent.stopPropagation();
+      const infos = state.selected.map(getWordInfo).filter(Boolean);
+      if (!infos.length) return;
+      suppressWordClickUntil = Date.now() + 500;
+      querySubtitleDatabase({
+        segmentId: infos[0].segmentId,
+        word: infos.map((info) => info.word).join(" "),
+        text: infos[0].text,
+        start: Math.min(...infos.map((info) => Number(info.start) || 0)),
+        end: Math.max(...infos.map((info) => Number(info.end) || 0)),
+        words: infos.map((info) => info.word),
+      });
+    };
+
+    state.timer = setTimeout(activate, 280);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  });
+}
+
 function injectOverlay() {
   if (document.getElementById(ROOT_ID)) return;
   panel = document.createElement("section");
@@ -116,6 +210,7 @@ function injectOverlay() {
     <div class="rt-list"></div>
   `;
   document.body.appendChild(panel);
+  setupWordSelection(panel);
   rtList = panel.querySelector(".rt-list");
   rtStatus = panel.querySelector(".rt-status");
   const autoScroll = panel.querySelector(".rt-autoscroll");
@@ -258,16 +353,19 @@ function renderSubtitle(j) {
         const wordTag = document.createElement("span");
         wordTag.className = "rt-word";
         wordTag.textContent = part;
-        wordTag.title = "查询数据库（接口暂定）";
+        const normalizedWord = part.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "") || part;
+        wordTag.__subtitleWord = {
+          segmentId: j.segmentId,
+          word: normalizedWord,
+          text: fullText,
+          start: startSec,
+          end: Number(line.dataset.end),
+        };
+        wordTag.title = "单击查询；按住左键拖动可选择多个词";
         wordTag.addEventListener("click", (e) => {
           e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
-          querySubtitleDatabase({
-            segmentId: j.segmentId,
-            word: part.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "") || part,
-            text: fullText,
-            start: startSec,
-            end: Number(line.dataset.end),
-          });
+          if (Date.now() < suppressWordClickUntil) return;
+          queryWordTag(wordTag);
         });
         textEl.appendChild(wordTag);
       }

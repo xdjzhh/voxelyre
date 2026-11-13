@@ -49,8 +49,9 @@
 #realtime-overlay-root .rt-line:hover { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.08); }
 #realtime-overlay-root .rt-time { flex: 0 0 41px; padding-top: 2px; color: #ffd60a; font-size: 11px; font-variant-numeric: tabular-nums; }
 #realtime-overlay-root .rt-text { flex: 1; min-width: 0; white-space: pre-wrap; }
-#realtime-overlay-root .rt-word { border-radius: 4px; cursor: help; }
+#realtime-overlay-root .rt-word { border-radius: 4px; cursor: help; user-select: none; }
 #realtime-overlay-root .rt-word:hover { background: rgba(255,214,10,.2); outline: 1px solid rgba(255,214,10,.4); }
+#realtime-overlay-root .rt-word.selected { color: #fff7c2; background: rgba(255,214,10,.32); outline: 1px solid rgba(255,214,10,.7); }
 #realtime-overlay-root .rt-line.partial { color: rgba(245,245,247,.56); font-style: italic; }
 #realtime-overlay-root .rt-line.final { color: #f5f5f7; }
 #realtime-overlay-root .rt-line.latest { background: rgba(255,214,10,.08); }
