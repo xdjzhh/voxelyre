@@ -118,7 +118,7 @@ function selectWordRange(anchor, target) {
 function queryWordTag(wordTag) {
   const info = getWordInfo(wordTag);
   if (!info) return;
-  querySubtitleDatabase(info);
+  querySubtitleDatabase({ ...info, selectionMode: "single" });
 }
 
 function setupWordSelection(root) {
@@ -174,6 +174,7 @@ function setupWordSelection(root) {
         start: Math.min(...infos.map((info) => Number(info.start) || 0)),
         end: Math.max(...infos.map((info) => Number(info.end) || 0)),
         words: infos.map((info) => info.word),
+        selectionMode: "multi",
       });
     };
 
@@ -269,6 +270,23 @@ function injectOverlay() {
 // （跨域时建议 chrome.runtime.sendMessage 走后台 fetch，后台已有 host_permissions）。
 function querySubtitleDatabase(payload) {
   // TODO: 查询接口暂定
+  const mode = payload.selectionMode === "multi" ? "MULTI" : "SINGLE";
+  const trace = {
+    selectionMode: payload.selectionMode || "single",
+    segmentId: payload.segmentId,
+    word: payload.word,
+    words: payload.words,
+    text: payload.text,
+    start: payload.start,
+    end: payload.end,
+  };
+  console.info(`[SUBTITLE_QUERY_${mode}] invoked`, trace);
+  try {
+    chrome.runtime.sendMessage({
+      type: "A_LOG",
+      msg: `[SUBTITLE_QUERY_${mode}] ${JSON.stringify(trace)}`,
+    });
+  } catch (_error) {}
   setStatus(`查询接口暂定：${payload.word}`);
   console.info("[SUBTITLE_QUERY]", payload);
 }
