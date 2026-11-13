@@ -1,0 +1,64 @@
+/* Apple Notes-inspired floating subtitle card. Behaviour and selectors used by
+   content.js are intentionally preserved; this file only changes presentation. */
+#realtime-overlay-root {
+  --rt-opacity: .68;
+  all: initial;
+  position: fixed;
+  z-index: 2147483647;
+  right: 24px;
+  bottom: 76px;
+  width: min(470px, calc(100vw - 32px));
+  height: auto;
+  min-width: 320px;
+  max-width: calc(100vw - 16px);
+  max-height: min(68vh, 680px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  resize: both;
+  color: #f5f5f7;
+  background: rgba(28, 28, 30, var(--rt-opacity));
+  border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 22px;
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .45), 0 4px 14px rgba(0, 0, 0, .25), inset 0 1px 0 rgba(255,255,255,.07);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  font-size: 14px;
+  line-height: 1.45;
+  backdrop-filter: blur(24px) saturate(135%);
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+}
+
+#realtime-overlay-root *, #realtime-overlay-root *::before, #realtime-overlay-root *::after { box-sizing: border-box; font-family: inherit; }
+#realtime-overlay-root .rt-header { display: flex; align-items: center; justify-content: space-between; gap: 14px; min-height: 52px; padding: 11px 16px; cursor: move; user-select: none; border-bottom: 1px solid rgba(255,255,255,.08); }
+#realtime-overlay-root .rt-heading { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+#realtime-overlay-root .rt-heading-title { display: flex; align-items: center; gap: 8px; }
+#realtime-overlay-root .rt-live-label { color: #f5f5f7; font-size: 13px; font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
+#realtime-overlay-root .rt-status { max-width: 245px; overflow: hidden; color: #9a9aa1; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
+#realtime-overlay-root .rt-actions { display: flex; align-items: center; gap: 5px; }
+#realtime-overlay-root .rt-opacity { display: flex; align-items: center; gap: 5px; margin: 0 3px; color: #9a9aa1; font-size: 10px; white-space: nowrap; cursor: default; }
+#realtime-overlay-root .rt-opacity input { width: 64px; accent-color: #ffd60a; }
+#realtime-overlay-root button { color: inherit; border: 0; background: transparent; }
+#realtime-overlay-root .rt-start, #realtime-overlay-root .rt-minimize, #realtime-overlay-root .rt-close { width: 27px; height: 27px; padding: 0; border-radius: 9px; font-size: 17px; line-height: 25px; cursor: pointer; }
+#realtime-overlay-root .rt-minimize, #realtime-overlay-root .rt-close { color: #b5b5bb; }
+#realtime-overlay-root .rt-autoscroll { min-width: 84px; padding: 6px 10px; color: #d4d4d8; border: 1px solid rgba(255,255,255,.18); border-radius: 999px; background: rgba(255,255,255,.08); font-size: 10px; white-space: nowrap; cursor: pointer; }
+#realtime-overlay-root .rt-autoscroll.disabled { color: #77777e; border-color: rgba(255,255,255,.1); background: rgba(255,255,255,.04); }
+#realtime-overlay-root .rt-start:hover, #realtime-overlay-root .rt-minimize:hover, #realtime-overlay-root .rt-close:hover, #realtime-overlay-root .rt-autoscroll:hover { background: rgba(255,255,255,.16); }
+#realtime-overlay-root .rt-live-dot { width: 6px; height: 6px; border-radius: 50%; background: #34c759; box-shadow: 0 0 0 3px rgba(52,199,89,.12); }
+#realtime-overlay-root .rt-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 5px 9px 13px; }
+#realtime-overlay-root .rt-line { display: flex; width: 100%; gap: 11px; padding: 9px 10px; margin: 3px 0; color: rgba(245,245,247,.78); font-size: 13px; text-align: left; border: 1px solid transparent; border-radius: 13px; cursor: pointer; transition: background .15s ease, border-color .15s ease; }
+#realtime-overlay-root .rt-line:hover { background: rgba(255,255,255,.08); border-color: rgba(255,255,255,.08); }
+#realtime-overlay-root .rt-time { flex: 0 0 41px; padding-top: 2px; color: #ffd60a; font-size: 11px; font-variant-numeric: tabular-nums; }
+#realtime-overlay-root .rt-text { flex: 1; min-width: 0; white-space: pre-wrap; }
+#realtime-overlay-root .rt-word { border-radius: 4px; cursor: help; }
+#realtime-overlay-root .rt-word:hover { background: rgba(255,214,10,.2); outline: 1px solid rgba(255,214,10,.4); }
+#realtime-overlay-root .rt-line.partial { color: rgba(245,245,247,.56); font-style: italic; }
+#realtime-overlay-root .rt-line.final { color: #f5f5f7; }
+#realtime-overlay-root .rt-line.latest { background: rgba(255,214,10,.08); }
+#realtime-overlay-root .rt-line.current { background: rgba(255,214,10,.18); border-color: rgba(255,214,10,.48); box-shadow: inset 3px 0 0 #ffd60a; }
+#realtime-overlay-root.collapsed { width: auto; max-height: none; }
+#realtime-overlay-root.collapsed { height: auto; min-height: 0; resize: none; }
+#realtime-overlay-root.collapsed .rt-status, #realtime-overlay-root.collapsed .rt-opacity, #realtime-overlay-root.collapsed .rt-autoscroll, #realtime-overlay-root.collapsed .rt-list { display: none; }
+#realtime-overlay-root.collapsed .rt-header { min-height: 52px; border-bottom: 0; }
+#realtime-overlay-root.collapsed .rt-live-label { font-size: 13px; }
+#realtime-overlay-root ::-webkit-scrollbar { width: 7px; }
+#realtime-overlay-root ::-webkit-scrollbar-thumb { border-radius: 99px; background: rgba(255,255,255,.18); }

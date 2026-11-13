@@ -1,0 +1,1238 @@
+// 方案A：页面内旁路录音（非 tabCapture）+ 悬浮透明字幕窗
+// 录音：找到主 <video> -> captureStream() -> AudioWorklet(实际采样率) -> PCM16
+//      -> base64 过 port -> 后台 WS 直连 ASR（Moonshine）
+// 显示：参考 lingo-overlay-extension，在页面右下角注入半透明悬浮窗，
+//      partial 行内替换更新（不重复堆叠），final 定稿高亮
+
+let actx = null, srcNode = null, workletNode = null, silentGain = null, port = null;
+let recording = false;
+let startingCapture = false;
+let autoStartEnabled = true;
+let videoEl = null;
+let highlightVideo = null;
+let recognizedUntil = null; // 已实际送入 ASR 的视频边界，不使用字幕返回时刻
+let replayBoundary = null;  // 回跳时记录的旧识别边界
+let pausedRecog = false;    // 回放已识别区间时不向 ASR 发送音频
+let videoPaused = false;    // 视频暂停时挂起音频采集，避免继续发送静音 PCM
+let sentSamples = 0;        // 当前 ASR 会话累计发送样本数
+let sessionVideoDuration = 0;
+let subtitleSessionKey = 0;
+let fallbackAttempted = false;
+let waitingForSessionRestart = false;
+// 流重置等待期本地缓冲的音频块：session-reset 后按新时间轴补发，避免音频空洞
+let restartBuffer = [];
+let autoScrollEnabled = true;
+let autoScrollProgrammatic = false;
+let autoScrollProgrammaticToken = 0;
+let autoScrollUserIntent = false;
+let replayFrameVideo = null;
+let captureVideoOrigin = null;
+let captureAudioOrigin = null;
+let capturePlaybackRate = 1;
+let captureSilentSince = null;
+let captureRestartScheduled = false;
+let captureRestartCooldownUntil = 0;
+
+// 平滑滚动会异步触发多个 scroll 事件；使用 token 防止旧定时器提前
+// 解除保护，把程序滚动误判成用户手动滚动。
+function beginProgrammaticScroll() {
+  autoScrollProgrammatic = true;
+  const token = ++autoScrollProgrammaticToken;
+  setTimeout(() => {
+    if (token === autoScrollProgrammaticToken) autoScrollProgrammatic = false;
+  }, 900);
+}
+
+// ---------- 路径C：劫持原网站字幕（参照沉浸式翻译，只获取不翻译） ----------
+// inject.js 在 MAIN world 钩 XHR/fetch 捕获播放器发出的字幕 URL，经 window.postMessage
+// 转发到这里，由后台代抓整份字幕文档，解析后走现有 renderSubtitle 管线显示。
+let webSubtitlesEnabled = false;   // 开关
+let webCues = null;               // [{start, end, text}]，按 start 升序
+let webRenderedIndex = 0;         // 已渲染到的 cue 下标
+let webFoundUrl = null;           // 最近劫持到的字幕 URL（未开启时也记录，便于开关即用）
+let webLastHref = location.href;  // SPA 路由变化检测
+// 三方案互斥：null（未启动）| "local"（内置模型）| "ws"（远程ASR）| "web"（网站字幕劫持）
+// 切换方案时中断当前方案并清空全部字幕，不保留历史记录。
+let currentMode = null;
+
+// ---------- 悬浮窗 ----------
+const ROOT_ID = "realtime-overlay-root";
+let panel = null, rtList = null, rtStatus = null;
+let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕时间换算
+
+function formatTime(sec) {
+  const t = Math.max(0, Math.floor(sec));
+  return Math.floor(t / 60) + ":" + String(t % 60).padStart(2, "0");
+}
+
+function setStatus(msg) {
+  if (rtStatus) rtStatus.textContent = msg;
+  chrome.runtime.sendMessage({ type: "A_LOG", msg: msg });
+}
+
+function makeDraggable(header) {
+  let dragging = false, offsetX = 0, offsetY = 0;
+  header.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button, input")) return;
+    dragging = true;
+    const rect = panel.getBoundingClientRect();
+    offsetX = e.clientX - rect.left;
+    offsetY = e.clientY - rect.top;
+    header.setPointerCapture(e.pointerId);
+  });
+  header.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    panel.style.left = Math.max(8, e.clientX - offsetX) + "px";
+    panel.style.top = Math.max(8, e.clientY - offsetY) + "px";
+    panel.style.right = "auto";
+    panel.style.bottom = "auto";
+  });
+  header.addEventListener("pointerup", () => { dragging = false; });
+}
+
+function injectOverlay() {
+  if (document.getElementById(ROOT_ID)) return;
+  panel = document.createElement("section");
+  panel.id = ROOT_ID;
+  panel.innerHTML = `
+    <div class="rt-header">
+      <div class="rt-heading">
+        <div class="rt-heading-title">
+          <span class="rt-live-label">实时字幕便签</span>
+          <span class="rt-live-dot" aria-label="运行状态"></span>
+        </div>
+        <span class="rt-status">待开始</span>
+      </div>
+      <div class="rt-actions">
+        <button class="rt-autoscroll" type="button" title="自动滚动">自动滚动 · 开</button>
+        <label class="rt-opacity" title="调整透明度">
+          <span>透明度</span>
+          <input type="range" min="20" max="100" value="68" />
+        </label>
+        <button class="rt-minimize" type="button" title="折叠">−</button>
+        <button class="rt-close" type="button" title="关闭">×</button>
+      </div>
+    </div>
+    <div class="rt-list"></div>
+  `;
+  document.body.appendChild(panel);
+  rtList = panel.querySelector(".rt-list");
+  rtStatus = panel.querySelector(".rt-status");
+  const autoScroll = panel.querySelector(".rt-autoscroll");
+  const updateAutoScrollButton = () => {
+    autoScroll.textContent = `自动滚动: ${autoScrollEnabled ? "开" : "关"}`;
+    autoScroll.classList.toggle("disabled", !autoScrollEnabled);
+  };
+  autoScroll.addEventListener("click", () => {
+    autoScrollEnabled = !autoScrollEnabled;
+    updateAutoScrollButton();
+  });
+  rtList.addEventListener("scroll", () => {
+    if (autoScrollProgrammatic && !autoScrollUserIntent) return;
+    autoScrollUserIntent = false;
+    const atBottom = rtList.scrollTop + rtList.clientHeight >= rtList.scrollHeight - 24;
+    if (!atBottom && autoScrollEnabled) {
+      autoScrollEnabled = false;
+      updateAutoScrollButton();
+    }
+  });
+  // wheel/touch 代表用户明确开始浏览历史字幕；下一次 scroll 不应被
+  // 程序滚动保护吞掉。
+  rtList.addEventListener("wheel", () => { autoScrollUserIntent = true; }, { passive: true });
+  rtList.addEventListener("touchstart", () => { autoScrollUserIntent = true; }, { passive: true });
+  updateAutoScrollButton();
+
+  const opacity = panel.querySelector("input[type=range]");
+  chrome.storage.local.get("overlayOpacity").then(({ overlayOpacity }) => {
+    const saved = Number(overlayOpacity);
+    if (!Number.isFinite(saved)) return;
+    const value = Math.min(100, Math.max(20, Math.round(saved)));
+    opacity.value = String(value);
+    panel.style.setProperty("--rt-opacity", String(value / 100));
+  }).catch(() => {});
+  opacity.addEventListener("input", () => {
+    const value = Math.min(100, Math.max(20, Number(opacity.value) || 68));
+    panel.style.setProperty("--rt-opacity", String(value / 100));
+    chrome.storage.local.set({ overlayOpacity: value }).catch(() => {});
+  });
+  const minimize = panel.querySelector(".rt-minimize");
+  minimize.addEventListener("click", () => {
+    panel.classList.toggle("collapsed");
+    minimize.textContent = panel.classList.contains("collapsed") ? "+" : "−";
+  });
+  panel.querySelector(".rt-close").addEventListener("click", () => {
+    chrome.storage.local.remove("rtMode").catch(() => {});
+    interruptCurrentMode();
+    clearAllSubtitles();
+    panel.remove(); panel = null; rtList = null; rtStatus = null;
+  });
+  makeDraggable(panel.querySelector(".rt-header"));
+}
+
+// 字幕数据库查询钩子：点击定稿字幕中的某个词汇标签时触发。
+// 查询接口暂定——接口确定后在此替换为实际请求
+// （跨域时建议 chrome.runtime.sendMessage 走后台 fetch，后台已有 host_permissions）。
+function querySubtitleDatabase(payload) {
+  // TODO: 查询接口暂定
+  setStatus(`查询接口暂定：${payload.word}`);
+  console.info("[SUBTITLE_QUERY]", payload);
+}
+
+// 字幕渲染：同 segmentId 替换（partial 修正不堆叠）；带视频内起始时间，点击跳转
+function renderSubtitle(j) {
+  if (!rtList) return;
+  const id = `seg-${subtitleSessionKey}-${j.segmentId}`;
+  let line = rtList.querySelector('[data-seg="' + id + '"]');
+  const existed = Boolean(line); // #region debug-point render-replace（配合下方埋点）
+  if (!line) {
+    // #region debug-point render-miss-note
+    // 新建行分支见下方 render-new 埋点
+    // #endregion
+    line = document.createElement("div");
+    line.dataset.seg = id;
+    // offset 尚未锚定（会话重启后首帧音频未到）时，用采集锚点（≈重启点视频时间）兜底，
+    // 避免字幕时间显示为 0:00
+    const offset = Number.isFinite(captureOffset)
+      ? captureOffset
+      : (Number.isFinite(captureVideoOrigin) ? captureVideoOrigin : 0);
+    line.dataset.offset = offset;
+    const startSec0 = j.absoluteTime ? Number(j.start || 0) : offset + Number(j.start || 0);
+    // #region debug-point render-new
+    dbg("render-new", { seg: id, type: j.type, offset: Number(offset.toFixed(2)), start: Number((j.start || 0).toFixed?.(2) ?? j.start), lines: rtList.children.length, capOff: captureOffset === null ? null : Number(captureOffset.toFixed(2)) });
+    // #endregion
+    const time = document.createElement("span");
+    time.className = "rt-time";
+    time.textContent = formatTime(startSec0);
+    const text = document.createElement("span");
+    text.className = "rt-text";
+    line.appendChild(time);
+    line.appendChild(text);
+    line.addEventListener("click", () => {
+      autoScrollEnabled = true;
+      panel.querySelector(".rt-autoscroll").textContent = "自动滚动: 开";
+      panel.querySelector(".rt-autoscroll").classList.remove("disabled");
+      const v = findBestVideo();
+      if (!v) { setStatus("未找到视频，无法跳转"); return; }
+      v.currentTime = startSec0;
+      highlightSubtitleAt(startSec0);
+      v.play().catch(() => {});
+    });
+    rtList.appendChild(line);
+  }
+  // #region debug-point render-replace
+  if (existed && j.type === "subtitle.final" && Number(line.dataset.textLen || 0) !== (j.text || "").length) {
+    dbg("render-replace", { seg: id, oldLen: Number(line.dataset.textLen || 0), newLen: (j.text || "").length, shownStart: line.dataset.start });
+  }
+  line.dataset.textLen = String((j.text || "").length);
+  // #endregion
+  // 视频内时间 = 首帧音频时间 + ASR 会话相对秒
+  const startSec = j.absoluteTime
+    ? Number(j.start || 0)
+    : Number(line.dataset.offset) + Number(j.start || 0);
+  line.dataset.start = String(startSec);
+  line.dataset.end = String(j.absoluteTime
+    ? Number(j.end || j.start || 0)
+    : Number(line.dataset.offset) + Number(j.end || j.start || 0));
+  const isRevision = j.type === "subtitle.revise";
+  const isFinal = j.type === "subtitle.final" || isRevision;
+  line.className = "rt-line " + (isFinal ? "final" : "partial") + (isRevision ? " revised" : "");
+  // partial 阶段 ASR 可能回修正起始时间，同步更新
+  const timeEl = line.querySelector(".rt-time");
+  if (timeEl.textContent !== formatTime(startSec)) timeEl.textContent = formatTime(startSec);
+  const prefix = isRevision ? "↻ " : (isFinal ? "✓ " : "… ");
+  const fullText = j.text || "";
+  const textEl = line.querySelector(".rt-text");
+  if (isFinal) {
+    // 定稿字幕：逐词渲染为可点击的查询标签，点击某个词即以该词查询数据库（接口暂定）
+    const tokenKey = prefix + fullText;
+    if (line.dataset.tokenized !== tokenKey) {
+      line.dataset.tokenized = tokenKey;
+      textEl.textContent = "";
+      textEl.appendChild(document.createTextNode(prefix));
+      for (const part of fullText.split(/(\s+)/)) {
+        if (!part) continue;
+        if (/^\s+$/.test(part)) {
+          textEl.appendChild(document.createTextNode(part));
+          continue;
+        }
+        const wordTag = document.createElement("span");
+        wordTag.className = "rt-word";
+        wordTag.textContent = part;
+        wordTag.title = "查询数据库（接口暂定）";
+        wordTag.addEventListener("click", (e) => {
+          e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
+          querySubtitleDatabase({
+            segmentId: j.segmentId,
+            word: part.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "") || part,
+            text: fullText,
+            start: startSec,
+            end: Number(line.dataset.end),
+          });
+        });
+        textEl.appendChild(wordTag);
+      }
+    }
+  } else {
+    textEl.textContent = prefix + fullText;
+  }
+  // 修正结果可能来自较早的字幕段，不能抢走实时字幕的滚动位置；
+  // 只有实时 partial/final 才标记 latest 并自动滚动。
+  if (!isRevision) {
+    rtList.querySelectorAll(".latest").forEach((n) => n.classList.remove("latest"));
+    line.classList.add("latest");
+    if (autoScrollEnabled) {
+      beginProgrammaticScroll();
+      line.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+  // 最多保留 80 行
+  // #region debug-point trim-80
+  if (rtList.children.length > 80) dbg("trim-80", { before: rtList.children.length });
+  // #endregion
+  while (rtList.children.length > 80) rtList.removeChild(rtList.firstChild);
+  highlightSubtitleAt(highlightVideo?.currentTime || 0);
+}
+
+function highlightSubtitleAt(currentTime) {
+  if (!rtList) return;
+  let active = null;
+  for (const line of rtList.children) {
+    const start = Number(line.dataset.start);
+    if (Number.isFinite(start) && start <= currentTime) active = line;
+  }
+  const previous = rtList.querySelector(".current");
+  if (previous === active) return;
+  if (previous) previous.classList.remove("current");
+  if (active) {
+    active.classList.add("current");
+    if (autoScrollEnabled) {
+      beginProgrammaticScroll();
+      active.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }
+  }
+}
+
+function dropOpenPartials() {
+  if (!rtList) return;
+  rtList.querySelectorAll(".rt-line.partial").forEach((line) => line.remove());
+}
+
+// #region debug-point dbg-helper
+// 临时调试插桩：双通道输出（F12 Console + background A_LOG→popup 日志），验证后移除
+function dbg(tag, data) {
+  const line = `[DBG:${tag}] ${typeof data === "string" ? data : JSON.stringify(data)}`;
+  console.info(line);
+  try { chrome.runtime.sendMessage({ type: "A_LOG", msg: line }); } catch (_e) {}
+}
+// #endregion
+
+// 将仍在推理中的 partial 行固化为 final 样式（保留文字，不删除）。
+// 用于会话重启/重置路径：避免"删掉正在推理的字幕"造成跳闪；
+// 新会话的 partial 会作为新行出现，不会与固化行冲突（会话 key 已递增）。
+function freezeOpenPartials() {
+  if (!rtList) return;
+  const parts = rtList.querySelectorAll(".rt-line.partial");
+  // #region debug-point freeze
+  if (parts.length) dbg("freeze", { frozen: parts.length, mode: currentMode, recording });
+  // #endregion
+  parts.forEach((line) => {
+    line.classList.remove("partial", "latest");
+    line.classList.add("final");
+  });
+}
+
+// ---------- 路径C：网站字幕劫持（获取 + 解析 + 渲染） ----------
+function decodeEntities(text) {
+  if (!/&\w+;|&#\d+;/.test(text)) return text;
+  const el = document.createElement("textarea");
+  el.innerHTML = text;
+  return el.value;
+}
+
+// YouTube JSON3: {events:[{tStartMs,dDurationMs,segs:[{utf8}]}]}
+function parseJson3(obj) {
+  const cues = [];
+  for (const ev of obj.events || []) {
+    if (!Array.isArray(ev.segs)) continue;
+    const text = ev.segs.map((s) => s.utf8 || "").join("").replace(/\s*\n\s*/g, " ").trim();
+    if (!text) continue;
+    const start = Number(ev.tStartMs || 0) / 1000;
+    cues.push({ start, end: start + Number(ev.dDurationMs || 2000) / 1000, text });
+  }
+  return cues;
+}
+
+// B站 AI 字幕 JSON: {body:[{from,to,content}]}
+function parseBiliJson(obj) {
+  const cues = [];
+  for (const c of obj.body || []) {
+    const start = Number(c.from), end = Number(c.to);
+    const text = decodeEntities(String(c.content || "")).trim();
+    if (!text || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    cues.push({ start, end, text });
+  }
+  return cues;
+}
+
+// YouTube timedtext XML: <transcript><text start="" dur="">…</text></transcript>
+function parseYouTubeXml(xmlText) {
+  try {
+    const doc = new DOMParser().parseFromString(xmlText, "text/xml");
+    if (doc.querySelector("parsererror")) return null;
+    const nodes = doc.querySelectorAll("text");
+    if (!nodes.length) return null;
+    const cues = [];
+    nodes.forEach((n) => {
+      const start = Number(n.getAttribute("start"));
+      const dur = Number(n.getAttribute("dur"));
+      const text = (n.textContent || "").replace(/\s*\n\s*/g, " ").trim();
+      if (!Number.isFinite(start) || !text) return;
+      cues.push({ start, end: start + (Number.isFinite(dur) ? dur : 2), text });
+    });
+    return cues;
+  } catch (_e) {
+    return null;
+  }
+}
+
+// WebVTT / SRT 兜底解析
+function parseVttTimestamp(s) {
+  const parts = String(s).trim().replace(",", ".").split(":").map(Number);
+  if (parts.some((n) => !Number.isFinite(n))) return NaN;
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  return NaN;
+}
+
+function parseVtt(text) {
+  const cues = [];
+  const lines = text.split(/\r?\n/);
+  const TIMING = /^\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})\s*-->\s*((?:\d{1,2}:)?\d{1,2}:\d{2}[.,]\d{1,3})/;
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(TIMING);
+    if (!m) continue;
+    const start = parseVttTimestamp(m[1]), end = parseVttTimestamp(m[2]);
+    const buf = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      if (!lines[j].trim()) break;
+      buf.push(lines[j]);
+      i = j;
+    }
+    const cueText = decodeEntities(buf.join(" ").replace(/<[^>]+>/g, "").replace(/\s+/g, " ")).trim();
+    if (!cueText || !Number.isFinite(start) || !Number.isFinite(end)) continue;
+    cues.push({ start, end, text: cueText });
+  }
+  return cues;
+}
+
+function parseSubtitleDocument(body, url) {
+  const text = String(body || "").replace(/^\uFEFF/, "").trim();
+  if (!text) return null;
+  if (text.startsWith("{")) {
+    try {
+      const obj = JSON.parse(text);
+      if (Array.isArray(obj.body)) return parseBiliJson(obj);
+      if (Array.isArray(obj.events)) return parseJson3(obj);
+    } catch (_e) {}
+    return null;
+  }
+  if (text.startsWith("<")) return parseYouTubeXml(text);
+  if (/^WEBVTT/i.test(text) || /-->/m.test(text)) return parseVtt(text);
+  return null;
+}
+
+// 字幕 URL 可能带过期签名（B站），必须劫持后立即代抓。
+// 后台抓取完成后通过 tabs.sendMessage 回推 SUBTITLE_DOC（不走 sendResponse，
+// 避免多上下文 listener 干扰响应通道），这里按 url 挂起等待。
+const pendingSubtitleFetches = new Map();
+
+function fetchSubtitleDoc(url) {
+  return new Promise((resolve) => {
+    const entry = pendingSubtitleFetches.get(url);
+    if (entry) { entry.waiters.push(resolve); return; } // 去重：同 URL 只发一次
+    const record = { waiters: [resolve] };
+    pendingSubtitleFetches.set(url, record);
+    // 兜底超时：SW 被回收等异常时避免永久挂起
+    setTimeout(() => {
+      if (pendingSubtitleFetches.get(url) !== record) return;
+      pendingSubtitleFetches.delete(url);
+      for (const w of record.waiters.splice(0)) w({ ok: false, error: "字幕抓取超时" });
+    }, 20000);
+    try {
+      chrome.runtime.sendMessage({ type: "FETCH_SUBTITLE", url }, () => { void chrome.runtime.lastError; });
+    } catch (error) {
+      if (pendingSubtitleFetches.get(url) === record) {
+        pendingSubtitleFetches.delete(url);
+        for (const w of record.waiters.splice(0)) w({ ok: false, error: error.message || String(error) });
+      }
+    }
+  });
+}
+
+// YouTube captionTracks 主动探测（inject.js 在 MAIN world 读取播放器内部状态）
+let webProbeSeq = 0;
+function probeYouTubeTracks() {
+  return new Promise((resolve) => {
+    const requestId = ++webProbeSeq;
+    const onMessage = (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || d.source !== "rt-subtitle-inject" || d.type !== "rt-subtitle-tracks" || d.requestId !== requestId) return;
+      window.removeEventListener("message", onMessage);
+      clearTimeout(timer);
+      resolve(Array.isArray(d.tracks) ? d.tracks : []);
+    };
+    const timer = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      resolve([]);
+    }, 800);
+    window.addEventListener("message", onMessage);
+    window.postMessage({ source: "rt-subtitle-content", type: "rt-subtitle-probe", requestId }, "*");
+  });
+}
+
+// 优先人工字幕（非 asr），同优先级下偏好中/英文轨道
+function pickYouTubeTrack(tracks) {
+  const score = (t) =>
+    (t.kind === "asr" ? 0 : 2) + (/^zh/i.test(t.lang || "") ? 1.5 : /^en/i.test(t.lang || "") ? 1 : 0);
+  return tracks.slice().sort((a, b) => score(b) - score(a))[0];
+}
+
+async function loadWebSubtitles(url, label = "") {
+  setStatus(`正在获取网站字幕${label ? `（${label}）` : ""}…`);
+  const res = await fetchSubtitleDoc(url);
+  if (!webSubtitlesEnabled) return; // 期间方案已被切换/停止，丢弃迟到结果
+  if (!res.ok) {
+    webLoadedUrl = null;
+    setStatus(`网站字幕获取失败：${res.error || "未知错误"}`);
+    return;
+  }
+  const cues = parseSubtitleDocument(res.body, url);
+  if (!cues || !cues.length) {
+    webLoadedUrl = null;
+    setStatus("网站字幕：未能解析出字幕内容");
+    return;
+  }
+  cues.sort((a, b) => a.start - b.start);
+  // 清掉上一个视频的网站字幕行；bump 会话 key 避免行 id 冲突
+  rtList?.querySelectorAll('[data-seg*="-web-"]').forEach((n) => n.remove());
+  subtitleSessionKey += 1;
+  webCues = cues;
+  webRenderedIndex = 0;
+  webLoadedUrl = url;
+  setStatus(`网站字幕已加载：${cues.length} 条${label ? `（${label}）` : ""}`);
+  tickWebSubtitles();
+}
+
+function tryLoadWebSubtitles() {
+  if (!webSubtitlesEnabled || webCues) return;
+  if (webFoundUrl) {
+    loadWebSubtitles(webFoundUrl);
+    return;
+  }
+  probeYouTubeTracks().then((tracks) => {
+    if (!webSubtitlesEnabled || webCues) return;
+    if (tracks.length) {
+      const track = pickYouTubeTrack(tracks);
+      const url = track.baseUrl + (track.baseUrl.includes("?") ? "&" : "?") + "fmt=json3";
+      loadWebSubtitles(url, track.name || track.lang);
+    } else {
+      setStatus("网站字幕：等待播放器请求字幕（B站需在播放器内开启AI字幕）");
+    }
+  });
+}
+
+// ---------- 三方案（内置模型 / 远程WS / 网站字幕）互斥切换 ----------
+function isAsrMode(mode) {
+  return mode === "local" || mode === "ws";
+}
+
+// 悬浮窗自动滚动按钮状态同步（方案切换时默认重新开启自动滚动）
+function setAutoScrollEnabled(enabled) {
+  autoScrollEnabled = enabled;
+  const btn = panel?.querySelector(".rt-autoscroll");
+  if (btn) {
+    btn.textContent = `自动滚动: ${enabled ? "开" : "关"}`;
+    btn.classList.toggle("disabled", !enabled);
+  }
+}
+
+// 清空当前全部字幕（方案切换不保留历史）
+function clearAllSubtitles() {
+  if (rtList) rtList.innerHTML = "";
+}
+
+// 中断当前方案：停 ASR 采集 / 关网站字幕，清模式标记
+function interruptCurrentMode() {
+  autoStartEnabled = false;
+  if (recording) stopCapture(); // 内部会将 currentMode 置 null 并刷新按钮
+  if (webSubtitlesEnabled) {
+    webSubtitlesEnabled = false;
+    resetWebSubtitles();
+  }
+  currentMode = null;
+}
+
+// 切换方案：中断旧方案 -> 清空字幕 -> 默认开自动滚动 -> 启动新方案。
+// 注意：重复点击同一方案不重启、不清空（内置模型首次加载需数秒，
+// 误触重开会导致字幕记录被清空）；需重启先用 ■ 停止。
+async function activateMode(mode) {
+  if (mode !== "local" && mode !== "ws" && mode !== "web") return;
+  if (mode === currentMode) {
+    setStatus(recording ? "该方案已在运行中" : "该方案已激活");
+    return;
+  }
+  interruptCurrentMode();
+  clearAllSubtitles();
+  setAutoScrollEnabled(true);
+  currentMode = mode;
+  // 记住本次选择：刷新/重开页面时自动按此方案启动（■ 停止会清除）
+  chrome.storage.local.set({ rtMode: mode }).catch(() => {});
+  if (mode === "web") {
+    webSubtitlesEnabled = true;
+    tryLoadWebSubtitles();
+    return;
+  }
+  // ASR 两方案共用采集管线，由 storage.asrMode 决定后台连接内置 Worker 还是远程 WS
+  await chrome.storage.local.set({ asrMode: mode === "local" ? "local" : "websocket" });
+  autoStartEnabled = true;
+  startCapture(false);
+}
+
+// ■ 停止：中断当前方案并清空字幕（清除自动启动配置）
+function stopCurrentMode() {
+  chrome.storage.local.remove("rtMode").catch(() => {});
+  interruptCurrentMode();
+  clearAllSubtitles();
+  setStatus("已停止");
+}
+
+function resetWebSubtitles() {
+  webCues = null;
+  webRenderedIndex = 0;
+  webFoundUrl = null;
+  webLoadedUrl = null;
+  rtList?.querySelectorAll('[data-seg*="-web-"]').forEach((n) => n.remove());
+}
+
+function onSpaNavigate() {
+  webLastHref = location.href;
+  resetWebSubtitles();
+  if (webSubtitlesEnabled) tryLoadWebSubtitles();
+}
+
+// 按视频进度渐进渲染网站字幕 cue（复用 ASR 定稿管线：行内时间、点击跳转、逐词查询）
+function tickWebSubtitles() {
+  if (!webSubtitlesEnabled || !webCues || !rtList) return;
+  const t = highlightVideo?.currentTime;
+  if (!Number.isFinite(t)) return;
+  while (webRenderedIndex < webCues.length && webCues[webRenderedIndex].start <= t + 0.05) {
+    const cue = webCues[webRenderedIndex];
+    renderSubtitle({
+      segmentId: `web-${webRenderedIndex}`,
+      start: cue.start,
+      end: cue.end,
+      text: cue.text,
+      type: "subtitle.final",
+      absoluteTime: true,
+    });
+    webRenderedIndex += 1;
+  }
+}
+
+// inject.js（MAIN world）-> content script 桥接
+window.addEventListener("message", (event) => {
+  if (event.source !== window) return;
+  const d = event.data;
+  if (!d || d.source !== "rt-subtitle-inject" || !d.type) return;
+  if (d.type === "rt-subtitle-found" && d.url) {
+    webFoundUrl = d.url;
+    if (webSubtitlesEnabled) {
+      if (d.url !== webLoadedUrl) loadWebSubtitles(d.url);
+    } else {
+      let host = "";
+      try { host = new URL(d.url).hostname; } catch (_e) {}
+      setStatus(`检测到网站字幕（${host}），点击"网站"按钮启用`);
+    }
+  }
+});
+// YouTube SPA 路由切换：重置并重新探测字幕轨道
+document.addEventListener("yt-navigate-finish", () => {
+  setTimeout(() => {
+    if (location.href !== webLastHref) onSpaNavigate();
+  }, 500);
+});
+
+// ---------- 旁路捕获（方案A） ----------
+function findBestVideo() {
+  const vids = Array.from(document.querySelectorAll("video"));
+  if (!vids.length) return null;
+  return vids.reduce((a, b) => {
+    const wa = a.videoWidth * a.videoHeight, wb = b.videoWidth * b.videoHeight;
+    return wb > wa ? b : a;
+  });
+}
+
+function onVideoPlay() {
+  videoPaused = false;
+  highlightSubtitleAt(highlightVideo?.currentTime || 0);
+  resumeAfterReplayIfNeeded();
+  if (waitingForSessionRestart || pausedRecog) return;
+  if (recording && actx?.state === "suspended") {
+    actx.resume().catch((error) => setStatus(`恢复音频采集失败：${error.message || error}`));
+    setStatus("视频继续播放，恢复音频采集");
+    return;
+  }
+  if (!recording && !startingCapture && autoStartEnabled && isAsrMode(currentMode)) startCapture(true);
+}
+
+function onVideoPause() {
+  if (!recording || videoEl !== highlightVideo) return;
+  videoPaused = true;
+  if (actx?.state === "running") actx.suspend().catch(() => {});
+  setStatus("视频已暂停，停止发送音频");
+}
+
+function scheduleCaptureRestart(reason) {
+  if (!recording || captureRestartScheduled || Date.now() < captureRestartCooldownUntil) return;
+  captureRestartScheduled = true;
+  captureRestartCooldownUntil = Date.now() + 30_000;
+  // #region debug-point silent-restart
+  dbg("silent-restart", { reason, silentSince: captureSilentSince ? Date.now() - captureSilentSince : null, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)), key: subtitleSessionKey });
+  // #endregion
+  setStatus(`捕获音频持续静音，正在重建音频流（${reason}）`);
+  const wasPlaying = Boolean(videoEl && !videoEl.paused);
+  setTimeout(() => {
+    captureRestartScheduled = false;
+    if (!recording) return;
+    stopCapture();
+    if (wasPlaying && autoStartEnabled) {
+      setTimeout(() => startCapture(true), 100);
+    }
+  }, 0);
+}
+
+function onVideoReady() {
+  if (!highlightVideo?.paused && !recording && !startingCapture && autoStartEnabled && isAsrMode(currentMode)) startCapture(true);
+}
+
+function onVideoTimelineEvent(event) {
+  const currentTime = highlightVideo?.currentTime || 0;
+  highlightSubtitleAt(currentTime);
+  if (!recording || videoEl !== highlightVideo) return;
+  if (event.type === "seeked") onSeeked();
+  else onTimeupdate();
+}
+
+function bindHighlightVideo() {
+  const next = findBestVideo();
+  if (!next || next === highlightVideo) return;
+  const captureVideoChanged = Boolean(recording && videoEl && videoEl !== next);
+  if (captureVideoChanged) {
+    setStatus("检测到页面视频元素切换，重建音频捕获");
+    stopCapture();
+  }
+  if (highlightVideo) {
+    highlightVideo.removeEventListener("play", onVideoPlay);
+    highlightVideo.removeEventListener("pause", onVideoPause);
+    highlightVideo.removeEventListener("loadedmetadata", onVideoReady);
+    highlightVideo.removeEventListener("canplay", onVideoReady);
+    highlightVideo.removeEventListener("timeupdate", onVideoTimelineEvent);
+    highlightVideo.removeEventListener("seeked", onVideoTimelineEvent);
+  }
+  highlightVideo = next;
+  if (replayFrameVideo !== highlightVideo) {
+    replayFrameVideo = highlightVideo;
+    const checkReplayFrame = () => {
+      if (recording && pausedRecog && !waitingForSessionRestart) {
+        resumeAfterReplayIfNeeded();
+      }
+      if (replayFrameVideo === highlightVideo && highlightVideo?.requestVideoFrameCallback) {
+        highlightVideo.requestVideoFrameCallback(checkReplayFrame);
+      }
+    };
+    if (highlightVideo.requestVideoFrameCallback) {
+      highlightVideo.requestVideoFrameCallback(checkReplayFrame);
+    }
+  }
+  highlightVideo.addEventListener("play", onVideoPlay);
+  highlightVideo.addEventListener("pause", onVideoPause);
+  highlightVideo.addEventListener("loadedmetadata", onVideoReady);
+  highlightVideo.addEventListener("canplay", onVideoReady);
+  highlightVideo.addEventListener("timeupdate", onVideoTimelineEvent);
+  highlightVideo.addEventListener("seeked", onVideoTimelineEvent);
+  highlightSubtitleAt(highlightVideo.currentTime || 0);
+  if (!highlightVideo.paused) onVideoPlay();
+}
+
+function floatTo16(f32) {
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
+    out[i] = s < 0 ? s * 32768 : s * 32767;
+  }
+  return out;
+}
+
+// Int16 PCM -> base64（chrome port 消息只支持 JSON 序列化，ArrayBuffer 会变 {}）
+function i16ToB64(i16) {
+  const u8 = new Uint8Array(i16.buffer);
+  let s = "";
+  const CH = 0x8000;
+  for (let i = 0; i < u8.length; i += CH) {
+    s += String.fromCharCode.apply(null, u8.subarray(i, i + CH));
+  }
+  return btoa(s);
+}
+
+function requestFallbackB(reason) {
+  if (fallbackAttempted) return;
+  fallbackAttempted = true;
+  setStatus(`方案A不可用（${reason}），正在尝试方案B…`);
+  chrome.runtime.sendMessage({ type: "START_B", reason });
+}
+
+// 内置方案直连通道：worker 事件经 offscreen port 直达（不经 background broadcast）
+function onLocalAsrPortMessage(data) {
+  if (!data || !data.event) return;
+  const ev = data.event;
+  if (ev.type === "subtitle.partial" || ev.type === "subtitle.final" || ev.type === "subtitle.revise") {
+    if (!waitingForSessionRestart) renderSubtitle(ev.text ? { ...ev, text: ev.text.toLowerCase() } : ev);
+  } else if (ev.type === "session.ready") {
+    // #region debug-point direct-ready
+    dbg("direct-ready", { waitingRestart: waitingForSessionRestart, restartBuffered: restartBuffer.length, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)) });
+    // #endregion
+    setStatus(`内置 ASR 运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
+    if (recording && waitingForSessionRestart) completeRecognitionRestart();
+  } else if (ev.type === "asr.state") {
+    setStatus(`内置 ASR：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
+  } else if (ev.type === "asr.latency") {
+    setStatus(`内置 ASR：音频 ${Number(ev.inputAudioSeconds || 0).toFixed(0)}s · 识别积压 ${Number(ev.transcriptBacklogMs || 0).toFixed(0)}ms`);
+  } else if (ev.type === "error") {
+    setStatus(`内置 ASR 错误：${ev.error || "未知"}`);
+  }
+}
+
+function beginRecognitionSession() {
+  freezeOpenPartials(); // 重启/重置时固化正在推理的行，不删除（防跳闪）
+  // #region debug-point begin-session
+  dbg("begin-session", { key: subtitleSessionKey + 1, videoTime: Number((videoEl?.currentTime ?? highlightVideo?.currentTime ?? 0).toFixed(2)), recording, waitingRestart: waitingForSessionRestart });
+  // #endregion
+  subtitleSessionKey += 1;
+  captureOffset = null;
+  sentSamples = 0;
+  sessionVideoDuration = 0;
+  recognizedUntil = null;
+  replayBoundary = null;
+  pausedRecog = false;
+  if (actx && videoEl) {
+    captureVideoOrigin = videoEl.currentTime;
+    captureAudioOrigin = actx.currentTime;
+    capturePlaybackRate = Math.max(0.25, Number(videoEl.playbackRate) || 1);
+  }
+}
+
+async function startCapture(automatic = false) {
+  if (recording || startingCapture) {
+    if (recording) setStatus("已在录制中");
+    return;
+  }
+  if (automatic && !autoStartEnabled) return;
+  if (!automatic) autoStartEnabled = true;
+  startingCapture = true;
+  setStatus("正在准备音频采集…");
+  const v = findBestVideo();
+  if (!v) {
+    startingCapture = false;
+    setStatus("未找到 <video>（先播放视频）");
+    return;
+  }
+  if (v.readyState < 2) {
+    startingCapture = false;
+    setStatus("视频未就绪，先点播放");
+    return;
+  }
+
+  let stream;
+  try {
+    stream = v.captureStream ? v.captureStream() : v.mozCaptureStream();
+  } catch (err) {
+    startingCapture = false;
+    requestFallbackB(`${err.name}: ${err.message}`);
+    return;
+  }
+  const audioTracks = stream.getAudioTracks();
+  if (!audioTracks.length) {
+    stream.getTracks().forEach((track) => track.stop());
+    startingCapture = false;
+    requestFallbackB("捕获的流没有音轨");
+    return;
+  }
+
+  try {
+    actx = new AudioContext();
+    await actx.audioWorklet.addModule(chrome.runtime.getURL("pcm-worklet.js"));
+    setStatus("正在连接识别服务…");
+    srcNode = actx.createMediaStreamSource(new MediaStream(audioTracks));
+    workletNode = new AudioWorkletNode(actx, "realtime-pcm-capture");
+    silentGain = actx.createGain();
+    silentGain.gain.value = 0;
+
+    // 内置方案数据面直连 offscreen（绕过 SW 的 30s 回收）；WS 方案仍走 background。
+    // createDocument resolve 时 offscreen 脚本可能尚未执行，必须 ping-pong 确认
+    // host.js 的 pcm-local onConnect 已就绪，否则 port 建立后无消费者、会话静默丢失。
+    if (currentMode === "local") {
+      setStatus("正在唤醒本地识别服务…");
+      for (let attempt = 0; attempt < 10; attempt += 1) {
+        try { await chrome.runtime.sendMessage({ type: "ENSURE_OFFSCREEN" }); } catch (_e) {}
+        const pong = await chrome.runtime.sendMessage({ type: "OFFSCREEN_PING" }).catch(() => null);
+        if (pong?.ok) break;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+    }
+    port = chrome.runtime.connect({ name: currentMode === "local" ? "pcm-local" : "pcm-A" });
+    port.onDisconnect.addListener(() => {
+      if (recording) {
+        setStatus("后台连接断开");
+        stopCapture();
+      }
+    });
+    if (currentMode === "local") {
+      port.onMessage.addListener(onLocalAsrPortMessage);
+    }
+    port.postMessage({ type: "SESSION_START", scheme: "A", sampleRate: actx.sampleRate });
+
+    recording = true;
+    videoEl = v;
+    videoPaused = Boolean(v.paused);
+    captureSilentSince = null;
+    captureRestartScheduled = false;
+    beginRecognitionSession();
+    fallbackAttempted = false;
+
+    workletNode.port.onmessage = (event) => {
+      if (!recording || !port || videoPaused || videoEl?.seeking) return;
+      const payload = event.data instanceof Float32Array ? { samples: event.data } : event.data;
+      const samples = payload.samples instanceof Float32Array
+        ? payload.samples
+        : new Float32Array(payload.samples || payload);
+      if (waitingForSessionRestart) {
+        // 流重置等待期：不丢弃音频，先本地缓冲（含采集时刻），reset 完成后补发
+        restartBuffer.push({
+          i16: floatTo16(samples),
+          sampleRate: actx.sampleRate,
+          rate: Math.max(0.25, Number(videoEl?.playbackRate) || 1),
+          wallMs: Date.now(),
+        });
+        if (restartBuffer.length > 150) restartBuffer.shift(); // ~15s 上限，防止服务端失联时无限增长
+        return;
+      }
+      if (pausedRecog) return;
+      let energy = 0;
+      let peak = 0;
+      for (let i = 0; i < samples.length; i += 1) {
+        const value = Math.abs(samples[i]);
+        energy += value * value;
+        if (value > peak) peak = value;
+      }
+      const rms = samples.length ? Math.sqrt(energy / samples.length) : 0;
+      const videoPlaying = Boolean(videoEl && !videoEl.paused && !videoEl.ended && videoEl.readyState >= 2);
+      if (videoPlaying && !videoPaused && rms < 0.003 && peak < 0.012) {
+        if (captureSilentSince === null) captureSilentSince = Date.now();
+        if (Date.now() - captureSilentSince >= 12_000) {
+          scheduleCaptureRestart("captureStream 静音超过 12 秒");
+          return;
+        }
+      } else if (rms >= 0.003 || peak >= 0.012 || !videoPlaying) {
+        captureSilentSince = null;
+      }
+      const playbackRate = Math.max(0.25, Number(videoEl?.playbackRate) || 1);
+      const chunkVideoDuration = samples.length / actx.sampleRate * playbackRate;
+      if (!Number.isFinite(captureOffset)) {
+        // 优先使用 AudioWorklet 的音频时钟，避免主线程/ASR 返回延迟造成时间漂移。
+        const workletStartTime = Number(payload.startTime);
+        if (Number.isFinite(workletStartTime) && Number.isFinite(captureAudioOrigin) && Number.isFinite(captureVideoOrigin)) {
+          captureOffset = Math.max(0, captureVideoOrigin + Math.max(0, workletStartTime - captureAudioOrigin) * capturePlaybackRate);
+        } else {
+          // 兼容旧 Worklet：首帧音频的起点 = 收到首个音频块时的视频时间 - 该块时长。
+          captureOffset = Math.max(0, (videoEl?.currentTime || 0) - chunkVideoDuration);
+        }
+      }
+      const i16 = floatTo16(samples);
+      const frameVideoStart = captureOffset + sessionVideoDuration;
+      sentSamples += i16.length;
+      sessionVideoDuration += chunkVideoDuration;
+      recognizedUntil = captureOffset + sessionVideoDuration;
+      port.postMessage({
+        type: "pcm",
+        b64: i16ToB64(i16),
+        n: i16.length,
+        sampleRate: actx.sampleRate,
+        videoStart: frameVideoStart,
+        videoEnd: recognizedUntil,
+        captureWallMs: Date.now(),
+      });
+    };
+
+    srcNode.connect(workletNode);
+    workletNode.connect(silentGain).connect(actx.destination);
+    await actx.resume();
+    captureVideoOrigin = v.currentTime;
+    captureAudioOrigin = actx.currentTime;
+    capturePlaybackRate = Math.max(0.25, Number(v.playbackRate) || 1);
+    startingCapture = false;
+    bindHighlightVideo();
+    setStatus("方案A运行中 PCM@" + actx.sampleRate + "Hz · 等待首帧音频");
+  } catch (error) {
+    startingCapture = false;
+    stopCapture();
+    requestFallbackB(`${error.name || "AudioWorklet"}: ${error.message || error}`);
+  }
+}
+
+// 跳转处理：回跳到已识别区间时暂停喂数；越过旧边界后直接恢复原流。
+function onSeeked() {
+  if (!recording || !videoEl) return;
+  if (waitingForSessionRestart) {
+    // 重置等待期内再次跳转：上次跳转后缓冲的音频已不在最终时间轴上，丢弃
+    restartBuffer.length = 0;
+    return;
+  }
+  const pos = videoEl.currentTime;
+  const boundary = replayBoundary ?? recognizedUntil ?? pos;
+  setStatus(`视频跳转 current=${pos.toFixed(2)} boundary=${Number(boundary).toFixed(2)} recognizedUntil=${Number(recognizedUntil).toFixed(2)}`);
+  if (pos < boundary - 0.5) {
+    replayBoundary = boundary;
+    pausedRecog = true;
+    if (actx?.state === "running") actx.suspend();
+    setStatus("回看已识别区间，暂停至 " + formatTime(boundary) + " 后恢复识别");
+  } else {
+    requestRecognitionRestart("跳转至 " + formatTime(pos) + "，等待 ASR 重启后继续识别");
+  }
+}
+
+function resumeAfterReplayIfNeeded() {
+  if (!pausedRecog || !videoEl || videoEl.seeking || !Number.isFinite(replayBoundary)) return;
+  const currentTime = videoEl.currentTime;
+  if (currentTime < replayBoundary) return;
+  // 回看期间未向 ASR 发送任何音频，引擎状态仍停留在边界处，
+  // 越界后的音频与旧流天然连续：无需重置流/重建连接，直接恢复喂数，
+  // 同时保留 Moonshine 的滑动上下文（精度更好、零音频丢失）。
+  setStatus(`回放到达识别边界 current=${currentTime.toFixed(2)} boundary=${replayBoundary.toFixed(2)}，继续原流识别`);
+  replayBoundary = null;
+  pausedRecog = false;
+  captureSilentSince = null;
+  if (actx?.state === "suspended" && !videoEl.paused) {
+    actx.resume().catch((error) => setStatus(`恢复音频采集失败：${error.message || error}`));
+  }
+}
+
+// 流重置/重连完成：重建时间轴锚点并补发缓冲音频。
+// running 与 session-reset 事件可能先后到达，用 waitingForSessionRestart 保证幂等。
+function completeRecognitionRestart() {
+  if (!waitingForSessionRestart) return;
+  beginRecognitionSession();
+  flushRestartBuffer();
+  waitingForSessionRestart = false;
+  pausedRecog = false;
+  autoScrollEnabled = true;
+  panel?.querySelector(".rt-autoscroll")?.classList.remove("disabled");
+  if (panel?.querySelector(".rt-autoscroll")) panel.querySelector(".rt-autoscroll").textContent = "自动滚动: 开";
+  videoPaused = Boolean(videoEl?.paused);
+  captureSilentSince = null;
+  if (!videoPaused && actx?.state === "suspended") {
+    actx.resume().catch((error) => setStatus(`恢复音频采集失败：${error.message || error}`));
+  }
+  setStatus("ASR 会话已就绪，继续识别");
+}
+
+// 补发流重置期间缓冲的音频：以"当前视频位置 - 缓冲总时长"为新锚点重新盖时间戳。
+function flushRestartBuffer() {
+  const chunks = restartBuffer.splice(0);
+  if (!chunks.length || !port || !recording) return;
+  let bufferedSeconds = 0;
+  for (const c of chunks) bufferedSeconds += c.i16.length / c.sampleRate * c.rate;
+  // 缓冲末尾 ≈ 当前播放位置，锚点 = 当前位置 - 缓冲总时长（视频秒）
+  captureOffset = Math.max(0, (videoEl?.currentTime || 0) - bufferedSeconds);
+  for (const c of chunks) {
+    const dur = c.i16.length / c.sampleRate * c.rate;
+    const frameVideoStart = captureOffset + sessionVideoDuration;
+    sentSamples += c.i16.length;
+    sessionVideoDuration += dur;
+    recognizedUntil = captureOffset + sessionVideoDuration;
+    port.postMessage({
+      type: "pcm",
+      b64: i16ToB64(c.i16),
+      n: c.i16.length,
+      sampleRate: c.sampleRate,
+      videoStart: frameVideoStart,
+      videoEnd: recognizedUntil,
+      captureWallMs: c.wallMs,
+    });
+  }
+  setStatus(`已补发 ${chunks.length} 块缓冲音频（${bufferedSeconds.toFixed(1)}s）`);
+}
+
+function requestRecognitionRestart(statusText) {
+  if (!recording || !port || waitingForSessionRestart) return;
+  setStatus(`请求重置 ASR stream: ${statusText}`);
+  // #region debug-point req-restart
+  dbg("req-restart", { pos: Number((videoEl?.currentTime || 0).toFixed(2)), boundary: Number((replayBoundary ?? recognizedUntil ?? 0).toFixed(2)), key: subtitleSessionKey });
+  // #endregion
+  waitingForSessionRestart = true;
+  pausedRecog = true;
+  // 不再挂起 AudioContext：重置窗口内继续采集并缓冲到 restartBuffer，
+  // session-reset 后按新时间轴补发，消除音频空洞。
+  freezeOpenPartials(); // 固化正在推理的行，不删除
+  port.postMessage({ type: "SESSION_RESTART" });
+  setStatus(statusText);
+}
+
+function onTimeupdate() {
+  resumeAfterReplayIfNeeded();
+}
+
+function stopCapture() {
+  if (!recording) return;
+  recording = false;
+  // #region debug-point stop-capture
+  dbg("stop-capture", { mode: currentMode, key: subtitleSessionKey, lines: rtList?.children.length ?? 0 });
+  // #endregion
+  pausedRecog = false;
+  if (videoEl) {
+    videoEl.removeEventListener("seeked", onSeeked);
+    videoEl.removeEventListener("timeupdate", onTimeupdate);
+    videoEl = null;
+  }
+  if (port) { try { port.postMessage({ type: "SESSION_STOP" }); port.disconnect(); } catch (e) {} port = null; }
+  if (workletNode) { try { workletNode.disconnect(); } catch (e) {} workletNode = null; }
+  if (silentGain) { try { silentGain.disconnect(); } catch (e) {} silentGain = null; }
+  if (srcNode) { try { srcNode.disconnect(); } catch (e) {} srcNode = null; }
+  if (actx) { try { actx.close(); } catch (e) {} actx = null; }
+  recognizedUntil = null;
+  replayBoundary = null;
+  videoPaused = false;
+  captureOffset = null;
+  captureVideoOrigin = null;
+  captureAudioOrigin = null;
+  capturePlaybackRate = 1;
+  waitingForSessionRestart = false;
+  fallbackAttempted = false;
+  captureSilentSince = null;
+  captureRestartScheduled = false;
+  restartBuffer = [];
+  freezeOpenPartials(); // 停止采集也保留正在推理的文字（记录不删）
+  // 注意：不清 currentMode。采集中断（视频元素切换、后台断线等）不等于方案退出，
+  // 保留激活态让 onVideoPlay 自动重建采集；方案退出由 interruptCurrentMode/stopCurrentMode 负责。
+  setStatus("已停止");
+}
+
+// ---------- 消息 ----------
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  // popup 方案控制入口（三方案切换已迁移到扩展弹窗界面）
+  if (msg.type === "ACTIVATE_MODE") {
+    void activateMode(msg.mode);
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "STOP_CURRENT") {
+    stopCurrentMode();
+    sendResponse({ ok: true });
+    return false;
+  }
+  if (msg.type === "GET_RT_STATE") {
+    sendResponse({ mode: currentMode, recording: recording, autoScrollEnabled: autoScrollEnabled });
+    return false;
+  }
+  if (msg.type === "SUBTITLE") {
+    if (!waitingForSessionRestart) renderSubtitle(msg.line && msg.line.text ? { ...msg.line, text: msg.line.text.toLowerCase() } : msg.line);
+  } else if (msg.type === "SUBTITLE_DOC") {
+    // 后台代抓网站字幕的回推结果：唤醒对应等待者
+    const record = pendingSubtitleFetches.get(msg.url);
+    if (record) {
+      pendingSubtitleFetches.delete(msg.url);
+      for (const waiter of record.waiters.splice(0)) {
+        waiter({ ok: Boolean(msg.ok), body: msg.body, error: msg.error });
+      }
+    }
+  } else if (msg.type === "ASR_STATUS") {
+    setStatus(msg.text);                // ASR 连接状态
+    if (msg.state === "running" && recording && waitingForSessionRestart) {
+      completeRecognitionRestart();
+    }
+    if (msg.state === "busy") {
+      autoStartEnabled = false;
+      if (recording) stopCapture();
+      currentMode = null;
+    }
+    if (msg.state === "stopped") freezeOpenPartials();
+    if (msg.state === "session-reset" && recording) {
+      if (waitingForSessionRestart) {
+        completeRecognitionRestart();
+      } else {
+        // 非预期重建（错误重连等）：ASR 音频秒已归零，重锚时间轴并补发缓冲；
+        // 保留已定稿历史行，仅丢弃未定稿 partial。
+        // #region debug-point unexpected-reset
+        dbg("unexpected-reset", { key: subtitleSessionKey, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)), restartBuffered: restartBuffer.length, text: msg.text });
+        // #endregion
+        beginRecognitionSession();
+        flushRestartBuffer();
+      }
+    }
+    if (msg.state === "fallback" && /暂不支持|失败/.test(msg.text || "")) {
+      fallbackAttempted = false;
+    }
+  } else if (msg.type === "START_A") {
+    // popup 触发：按当前 storage 中的 ASR 模式（内置/WS）启动方案
+    chrome.storage.local.get("asrMode").then((r) => {
+      activateMode(r.asrMode === "local" ? "local" : "ws");
+    });
+  } else if (msg.type === "ASR_AUTOSCROLL") {
+    autoScrollEnabled = msg.enabled !== false;
+    const button = panel?.querySelector(".rt-autoscroll");
+    if (button) {
+      button.textContent = `自动滚动: ${autoScrollEnabled ? "开" : "关"}`;
+      button.classList.toggle("disabled", !autoScrollEnabled);
+    }
+  } else if (msg.type === "STOP_A") {
+    stopCurrentMode();
+  } else if (msg.type === "PING_A") {
+    sendResponse({ alive: true, recording: recording });
+  }
+  return false;
+});
+
+// SPA 页面（YouTube/B站）切换路由后 body 可能重建，定期确保悬浮窗存在
+injectOverlay();
+bindHighlightVideo();
+// 初始化自动启动：按上次选择的方案（rtMode）加载；■/× 停止后会清除，不再自动启动
+chrome.storage.local.get("rtMode").then((r) => {
+  if (r.rtMode && !currentMode) activateMode(r.rtMode);
+}).catch(() => {});
+setInterval(() => {
+  if (!document.getElementById(ROOT_ID)) injectOverlay();
+  bindHighlightVideo();
+  if (recording && pausedRecog && !waitingForSessionRestart) {
+    resumeAfterReplayIfNeeded();
+  }
+  // 自愈：方案激活且视频在播但采集中断（如 offscreen/port 被系统清理），
+  // 2s 内自动重建采集，不需要用户手动干预
+  if (isAsrMode(currentMode) && autoStartEnabled && !recording && !startingCapture
+      && highlightVideo && !highlightVideo.paused) {
+    startCapture(true);
+  }
+  if (location.href !== webLastHref) onSpaNavigate(); // B站/通用 SPA 路由变化
+}, 2000);
+// 方案2：应用层心跳。MV3 service worker 空闲约 30s 会被浏览器回收，
+// 回看/暂停期间上行 PCM 与下行字幕事件都会停止，必须由页面主动发消息保活，
+// 否则 SW 被杀会连带断开 port 与 WebSocket。
+setInterval(() => {
+  if (recording && port) {
+    try { port.postMessage({ type: "keepalive" }); } catch (_e) {}
+  }
+}, 10000);
+setInterval(() => {
+  if (highlightVideo) highlightSubtitleAt(highlightVideo.currentTime || 0);
+  if (recording && videoEl === highlightVideo) onTimeupdate();
+  tickWebSubtitles();
+}, 250);

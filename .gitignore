@@ -1,0 +1,44 @@
+# Python caches and local environments
+__pycache__/
+*.py[cod]
+*.pyd
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# Local ASR runtime data
+ASR/logs/
+ASR/models/
+ASR/*.wav
+ASR/*.mp3
+ASR/*.pcm
+
+# Browser-extension/build artifacts
+node_modules/
+dist/
+build/
+.cache/
+
+# Local workspace/tooling files
+.trae/
+.trae-html-share-packages/
+.screenshots/
+.vscode/
+**/._*
+
+# Model binaries are downloaded/runtime assets, not source history
+realtime-extension/local-asr/model/*.onnx
+
+# Large archives and media/downloads
+*.rar
+*.zip
+*.7z
+*.mp4
+*.mkv
+*.webm
+
+# External/reference projects kept outside this repository history
+immersive-translate/
+mp4box.js/

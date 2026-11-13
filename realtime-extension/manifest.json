@@ -1,0 +1,75 @@
+{
+  "manifest_version": 3,
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "cross_origin_opener_policy": {
+    "value": "same-origin"
+  },
+  "cross_origin_embedder_policy": {
+    "value": "require-corp"
+  },
+  "name": "Realtime Subtitle POC",
+  "version": "0.1.0",
+  "description": "方案A: 页面内 captureStream 旁路录音 / 方案B: webRequest 抓URL + offscreen 陪播录制（不拉全量）",
+  "permissions": [
+    "offscreen",
+    "webRequest",
+    "storage",
+    "tabs"
+  ],
+  "host_permissions": [
+    "https://www.trylingolens.com/*",
+    "https://*.aliyuncs.com/*",
+    "https://www.youtube.com/*",
+    "https://*.googlevideo.com/*",
+    "https://www.bilibili.com/*",
+    "https://aisubtitle.hdslb.com/*",
+    "https://*.bilivideo.com/*",
+    "https://*.bilivideo.cn/*",
+    "https://*.akamaized.net/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.trylingolens.com/*",
+        "https://www.youtube.com/*",
+        "https://www.bilibili.com/*"
+      ],
+      "js": ["content.js"],
+      "css": ["overlay.css"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://www.youtube.com/*",
+        "https://www.bilibili.com/*"
+      ],
+      "js": ["inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["pcm-worklet.js"],
+      "matches": [
+        "https://www.trylingolens.com/*",
+        "https://www.youtube.com/*",
+        "https://www.bilibili.com/*"
+      ]
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  }
+}

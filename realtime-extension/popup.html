@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="dark">
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <main class="popup-shell">
+    <header class="popup-header">
+      <a id="loginLink" class="account-link" href="#">
+        <span class="account-avatar" aria-hidden="true">
+          <svg viewBox="0 0 32 32" role="img">
+            <circle cx="16" cy="16" r="16" fill="#e9eef6"/>
+            <rect x="8" y="10" width="16" height="13" rx="5" fill="#b9c8dc"/>
+            <circle cx="13" cy="16" r="1.7" fill="#f8fbff"/>
+            <circle cx="19" cy="16" r="1.7" fill="#f8fbff"/>
+            <path d="M12 20c2.2 1.8 5.8 1.8 8 0" fill="none" stroke="#f8fbff" stroke-width="1.4" stroke-linecap="round"/>
+            <path d="M16 7v3M13.5 7h5" stroke="#b9c8dc" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <span>未登录</span>
+      </a>
+      <div class="header-actions">
+        <button id="btnSettings" class="icon-button" title="打开扩展设置">⚙</button>
+      </div>
+    </header>
+
+    <section class="note-card mode-card">
+      <div class="card-heading">
+        <div>
+          <span id="modeKicker" class="card-kicker">识别方案</span>
+          <strong>选择字幕来源</strong>
+        </div>
+        <span class="sparkle">✦</span>
+      </div>
+      <div class="mode-row">
+        <div class="min-select-container mode-select-container">
+          <select id="modeSelect" class="min-select" aria-label="识别方案">
+            <option value="local">内置模型</option>
+            <option value="ws">远程 WS</option>
+            <option value="web">网站字幕</option>
+          </select>
+        </div>
+        <button id="btnStop" class="stop-card" title="停止当前方案并清空字幕">
+          <span class="stop-icon">■</span><span>停止</span>
+        </button>
+      </div>
+      <div class="mode-hint">三种方案互斥，切换时会重新建立当前字幕时间线</div>
+      <div class="mode-status-row">
+        <div class="mode-status-label">
+          <span id="modeStatusDot" class="connection-dot error"></span>
+          <span id="asrState" class="session-status">等待连接</span>
+        </div>
+        <button id="btnAutoScroll" class="ghost-button">自动滚动 · 开</button>
+      </div>
+    </section>
+
+    <section class="note-card translation-card">
+      <div class="card-heading compact">
+        <div>
+          <span class="card-kicker">翻译服务</span>
+          <strong>翻译模型</strong>
+        </div>
+        <span class="translation-mark">文</span>
+      </div>
+      <div class="min-select-container translation-select-container">
+        <select id="translationModel" class="min-select" aria-label="翻译模型">
+          <option value="none">暂不翻译</option>
+          <option value="gpt-4o-mini">GPT-4o mini</option>
+          <option value="deepseek-v3">DeepSeek-V3</option>
+          <option value="qwen3">Qwen3</option>
+          <option value="local">本地翻译模型</option>
+        </select>
+      </div>
+      <div class="translation-hint">翻译接口暂未接入，仅用于选择模型</div>
+    </section>
+
+    <section class="note-card logs-card" id="logsCard">
+      <div class="card-heading compact">
+        <div>
+          <span class="card-kicker">活动记录</span>
+          <strong>运行日志</strong>
+        </div>
+        <div class="logs-actions">
+          <button id="btnClear" class="ghost-button">清空</button>
+          <button id="btnLogsToggle" class="ghost-button">显示日志</button>
+        </div>
+      </div>
+      <div id="logs" class="logs-view" hidden></div>
+      <div class="logs-hint">日志默认隐藏，出现连接或识别异常时可展开查看。</div>
+    </section>
+
+    <footer class="popup-footer">当前页面 · 仅本地显示与处理</footer>
+  </main>
+  <script src="popup.js"></script>
+</body>
+</html>
