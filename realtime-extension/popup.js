@@ -50,10 +50,18 @@ $("btnAutoScroll").onclick = async () => {
 $("btnClear").onclick = () => send({ type: "CLEAR_ALL" });
 
 let logsOpen = false;
+let logsFollowTail = true;
+$('logs').addEventListener('scroll', () => {
+  const logs = $('logs');
+  logsFollowTail = logs.scrollTop + logs.clientHeight >= logs.scrollHeight - 24;
+});
 $("btnLogsToggle").onclick = () => {
   logsOpen = !logsOpen;
   $("logs").hidden = !logsOpen;
   $("btnLogsToggle").textContent = logsOpen ? "隐藏日志" : "显示日志";
+  if (logsOpen && logsFollowTail) {
+    requestAnimationFrame(() => { $("logs").scrollTop = $("logs").scrollHeight; });
+  }
 };
 
 async function refresh() {
@@ -62,8 +70,13 @@ async function refresh() {
   if (st) {
     $("asrState").textContent = ASR_STATE_NAMES[asrState] || "运行状态";
     $("btnAutoScroll").textContent = `自动滚动 · ${st.autoScrollEnabled === false ? "关" : "开"}`;
+    const shouldFollowTail = logsFollowTail;
     $("logs").textContent = (st.logs || []).join("\n");
-    if (logsOpen) $("logs").scrollTop = 99999;
+    if (logsOpen && shouldFollowTail) {
+      requestAnimationFrame(() => {
+        if (logsFollowTail) $("logs").scrollTop = $("logs").scrollHeight;
+      });
+    }
   }
 
   // 当前页面方案状态：同步下拉框；无 content script 时提示不可用
