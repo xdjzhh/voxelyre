@@ -57,7 +57,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["pcm-worklet.js"],
+      "resources": ["pcm-worklet.js", "talk-pcm-worklet.js"],
       "matches": [
         "https://www.trylingolens.com/*",
         "https://www.youtube.com/*",

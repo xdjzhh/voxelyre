@@ -61,6 +61,16 @@ let currentMode = null;
 const ROOT_ID = "realtime-overlay-root";
 let panel = null, rtList = null, rtStatus = null;
 let talkButton = null, talkPanel = null;
+let talkWs = null;
+let talkStream = null;
+let talkAudioContext = null;
+let talkWorkletNode = null;
+let talkPlaybackTime = 0;
+let talkSessionId = null;
+let talkReady = false;
+let talkClosing = false;
+let talkExpectedClose = false;
+const TALK_WS_URL = "ws://127.0.0.1:8780/ws";
 let suppressWordClickUntil = 0;
 let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕时间换算
 
@@ -198,6 +208,232 @@ function positionTalkPanel() {
   panel.classList.add("talk-panel-docked");
 }
 
+function setTalkState(text, kind = "connecting") {
+  if (!talkPanel) return;
+  const stateText = talkPanel.querySelector(".rt-talk-state-text");
+  const dot = talkPanel.querySelector(".rt-talk-state-dot");
+  if (stateText) stateText.textContent = text;
+  if (dot) {
+    dot.classList.remove("is-ok", "is-error", "is-stopped");
+    if (kind === "ok") dot.classList.add("is-ok");
+    if (kind === "error") dot.classList.add("is-error");
+    if (kind === "stopped") dot.classList.add("is-stopped");
+  }
+  const stop = talkPanel.querySelector(".rt-talk-stop");
+  if (stop) stop.disabled = !(talkWs && talkWs.readyState !== WebSocket.CLOSED);
+}
+
+function talkLog(message, detail = undefined) {
+  if (detail === undefined) console.info(`[Lingo][talk] ${message}`);
+  else console.info(`[Lingo][talk] ${message}`, detail);
+}
+
+function setTalkMessage(role, text, append = false) {
+  const target = talkPanel?.querySelector(`[data-talk-role="${role}"]`);
+  if (!target) return;
+  const value = String(text || "");
+  target.textContent = append ? `${target.textContent || ""}${value}` : value;
+}
+
+function talkEventText(event) {
+  if (!event || typeof event !== "object") return "";
+  return String(event.delta ?? event.transcript ?? event.text ?? event.error?.message ?? "");
+}
+
+function decodeTalkPcm16(base64) {
+  if (!base64) return new Int16Array(0);
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return new Int16Array(bytes.buffer);
+}
+
+function playTalkPcm16(base64, sampleRate = 24000) {
+  if (!base64 || !talkAudioContext || talkAudioContext.state === "closed") return;
+  const pcm = decodeTalkPcm16(base64);
+  if (!pcm.length) return;
+  const buffer = talkAudioContext.createBuffer(1, pcm.length, sampleRate);
+  const channel = buffer.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) channel[i] = pcm[i] / 32768;
+  const source = talkAudioContext.createBufferSource();
+  source.buffer = buffer;
+  source.connect(talkAudioContext.destination);
+  talkPlaybackTime = Math.max(talkPlaybackTime, talkAudioContext.currentTime + 0.02);
+  source.start(talkPlaybackTime);
+  talkPlaybackTime += buffer.duration;
+}
+
+function cleanupTalkMedia() {
+  try { talkWorkletNode?.disconnect(); } catch (_error) {}
+  talkWorkletNode = null;
+  if (talkStream) {
+    for (const track of talkStream.getTracks()) track.stop();
+  }
+  talkStream = null;
+  const context = talkAudioContext;
+  talkAudioContext = null;
+  talkPlaybackTime = 0;
+  if (context && context.state !== "closed") context.close().catch(() => {});
+}
+
+async function stopTalkSession(reason = "client_stop", statusText = "已停止") {
+  if (talkClosing) return;
+  talkLog("stopping", { reason });
+  talkClosing = true;
+  talkReady = false;
+  talkExpectedClose = true;
+  const ws = talkWs;
+  try {
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      try { ws.send(JSON.stringify({ type: "session.stop", reason })); } catch (_error) {}
+      ws.close(1000, reason.slice(0, 120));
+    } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+      ws.close(1000, reason.slice(0, 120));
+    }
+  } finally {
+    cleanupTalkMedia();
+    talkWs = null;
+    talkSessionId = null;
+    talkClosing = false;
+    setTalkState(statusText, statusText === "连接失败" ? "error" : "stopped");
+  }
+}
+
+function handleTalkEvent(event) {
+  if (!event || typeof event !== "object") return;
+  const type = event.type || "";
+  if (type !== "response.audio.delta") talkLog(`event ${type}`);
+  if (type === "session.accepted") {
+    talkSessionId = event.sessionId || null;
+    setTalkState("服务已连接，等待模型", "connecting");
+    return;
+  }
+  if (type === "session.created") {
+    setTalkState("模型会话已建立", "connecting");
+    return;
+  }
+  if (type === "session.updated") {
+    setTalkState("模型配置完成", "connecting");
+    return;
+  }
+  if (type === "session.ready") {
+    talkReady = true;
+    setTalkState("已连接，可以说话", "ok");
+    return;
+  }
+  if (type === "conversation.item.input_audio_transcription.delta") {
+    setTalkMessage("user", talkEventText(event), true);
+    return;
+  }
+  if (type === "conversation.item.input_audio_transcription.completed") {
+    setTalkMessage("user", talkEventText(event), false);
+    return;
+  }
+  if (type === "response.audio_transcript.delta" || type === "response.output_text.delta") {
+    setTalkMessage("assistant", talkEventText(event), true);
+    return;
+  }
+  if (type === "response.audio_transcript.done" || type === "response.output_text.done") {
+    const text = talkEventText(event);
+    if (text) setTalkMessage("assistant", text, false);
+    return;
+  }
+  if (type === "response.audio.delta") {
+    playTalkPcm16(event.delta, event.sample_rate || 24000);
+    return;
+  }
+  if (type === "session.expiring") {
+    setTalkState("会话即将结束", "connecting");
+    return;
+  }
+  if (type === "error") {
+    setTalkState("连接失败", "error");
+    setTalkMessage("assistant", talkEventText(event) || "实时对话服务返回错误。", false);
+  }
+}
+
+async function startTalkSession() {
+  if (talkWs && (talkWs.readyState === WebSocket.OPEN || talkWs.readyState === WebSocket.CONNECTING)) return;
+  const dialog = createTalkPanel();
+  setTalkState("正在连接", "connecting");
+  setTalkMessage("assistant", "正在连接本地实时对话服务……");
+  setTalkMessage("user", "麦克风开启后，你说的话会显示在这里。");
+  talkExpectedClose = false;
+  try {
+    // 先建立浏览器到本地服务的 WS；麦克风初始化较慢时，连接失败也能立即反馈到面板。
+    talkLog("connecting", { url: TALK_WS_URL });
+    const ws = new WebSocket(TALK_WS_URL);
+    talkWs = ws;
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => {
+      talkLog("browser websocket open");
+      setTalkState("已连接，正在初始化模型", "connecting");
+      ws.send(JSON.stringify({
+        type: "session.start",
+        sampleRate: 16000,
+        instructions: "你是当前视频场景下的口语练习助手，请围绕当前视频内容和用户进行自然对话。",
+        vadType: "semantic_vad",
+        silenceDurationMs: 600,
+        modalities: ["text", "audio"],
+        inputAudioTranscription: true,
+      }));
+    };
+    ws.onmessage = ({ data }) => {
+      if (typeof data !== "string") return;
+      try { handleTalkEvent(JSON.parse(data)); } catch (_error) {}
+    };
+    ws.onerror = () => {
+      if (talkExpectedClose || talkWs !== ws) return;
+      talkLog("browser websocket error");
+      setTalkState("连接失败", "error");
+      setTalkMessage("assistant", "无法连接本地实时对话服务，请确认 realtime-talk 已在 127.0.0.1:8780 启动。", false);
+      void stopTalkSession("connect_error", "连接失败");
+    };
+    ws.onclose = (event) => {
+      if (talkWs !== ws) return;
+      const expected = talkExpectedClose;
+      talkWs = null;
+      talkSessionId = null;
+      talkReady = false;
+      cleanupTalkMedia();
+      talkExpectedClose = false;
+      if (!expected) {
+        setTalkState("连接失败", "error");
+        setTalkMessage("assistant", `实时对话连接已断开（${event.code}）`, false);
+      }
+      const stop = dialog.querySelector(".rt-talk-stop");
+      if (stop) stop.disabled = true;
+    };
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前页面不支持麦克风访问");
+    talkStream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    if (!talkWs || talkExpectedClose || dialog.hidden) {
+      cleanupTalkMedia();
+      return;
+    }
+    talkAudioContext = new AudioContext();
+    await talkAudioContext.resume();
+    await talkAudioContext.audioWorklet.addModule(chrome.runtime.getURL("talk-pcm-worklet.js"));
+    if (!talkWs || talkExpectedClose || dialog.hidden) {
+      cleanupTalkMedia();
+      return;
+    }
+    const source = talkAudioContext.createMediaStreamSource(talkStream);
+    talkWorkletNode = new AudioWorkletNode(talkAudioContext, "realtime-talk-capture");
+    const silent = talkAudioContext.createGain();
+    silent.gain.value = 0;
+    source.connect(talkWorkletNode).connect(silent).connect(talkAudioContext.destination);
+    talkWorkletNode.port.onmessage = ({ data }) => {
+      if (talkReady && talkWs?.readyState === WebSocket.OPEN) talkWs.send(data);
+    };
+  } catch (error) {
+    const message = `连接失败：${error?.message || error}`;
+    await stopTalkSession("connect_error", "连接失败");
+    setTalkMessage("assistant", message, false);
+  }
+}
+
 function createTalkPanel() {
   if (talkPanel) return talkPanel;
   talkPanel = document.createElement("section");
@@ -209,9 +445,15 @@ function createTalkPanel() {
         <span class="rt-talk-kicker">口语练习</span>
         <strong>实时对话练习</strong>
       </div>
-      <button class="rt-talk-close" type="button" aria-label="关闭实时对话面板">×</button>
+      <div class="rt-talk-panel-actions">
+        <button class="rt-talk-refresh" type="button" aria-label="重新连接实时对话" title="重新连接">↻</button>
+        <button class="rt-talk-close" type="button" aria-label="关闭实时对话面板">×</button>
+      </div>
     </div>
-    <div class="rt-talk-state"><span class="rt-talk-state-dot"></span><span class="rt-talk-state-text">等待连接</span></div>
+    <div class="rt-talk-state">
+      <span class="rt-talk-state-meta"><span class="rt-talk-state-dot"></span><span class="rt-talk-state-text">等待连接</span></span>
+      <button class="rt-talk-stop" type="button" disabled>停止</button>
+    </div>
     <section class="rt-talk-message rt-talk-assistant">
       <div class="rt-talk-message-label">机器回答</div>
       <div class="rt-talk-message-text" data-talk-role="assistant">后端服务连接后，模型回答会显示在这里。</div>
@@ -220,13 +462,20 @@ function createTalkPanel() {
       <div class="rt-talk-message-label">我说的话</div>
       <div class="rt-talk-message-text" data-talk-role="user">麦克风开启后，你说的话会显示在这里。</div>
     </section>
-    <div class="rt-talk-panel-footer">WebRTC · 实时语音对话</div>
+    <div class="rt-talk-panel-footer">WebSocket · 实时语音对话</div>
   `;
   document.body.appendChild(talkPanel);
+  talkPanel.querySelector(".rt-talk-refresh").addEventListener("click", () => {
+    void restartTalkSession();
+  });
   talkPanel.querySelector(".rt-talk-close").addEventListener("click", () => {
     talkPanel.hidden = true;
     talkButton?.setAttribute("aria-expanded", "false");
     panel?.classList.remove("talk-panel-open", "talk-panel-docked");
+    void stopTalkSession("dialog_close");
+  });
+  talkPanel.querySelector(".rt-talk-stop").addEventListener("click", () => {
+    void stopTalkSession("manual_stop");
   });
   makeTalkPanelDraggable(talkPanel.querySelector(".rt-talk-panel-header"));
   return talkPanel;
@@ -239,7 +488,17 @@ function toggleTalkPanel() {
   panel?.classList.toggle("talk-panel-open", !dialog.hidden);
   if (!dialog.hidden) {
     if (!talkPanelDetached) positionTalkPanel();
+    void startTalkSession();
+  } else {
+    void stopTalkSession("dialog_close");
   }
+}
+
+async function restartTalkSession() {
+  if (!talkPanel || talkPanel.hidden) return;
+  await stopTalkSession("manual_refresh", "准备重新连接");
+  if (!talkPanel || talkPanel.hidden) return;
+  await startTalkSession();
 }
 
 window.addEventListener("resize", () => positionTalkPanel());
@@ -426,6 +685,7 @@ function injectOverlay() {
     minimize.textContent = panel.classList.contains("collapsed") ? "+" : "−";
   });
   panel.querySelector(".rt-close").addEventListener("click", () => {
+    void stopTalkSession("overlay_close");
     chrome.storage.local.remove("rtMode").catch(() => {});
     void discardTranscriptSession(transcriptState, "overlay-close");
     transcriptState = null;

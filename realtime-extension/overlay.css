@@ -104,12 +104,22 @@
 .rt-talk-panel *, .rt-talk-panel *::before, .rt-talk-panel *::after { box-sizing: border-box; font-family: inherit; }
 .rt-talk-panel-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 17px 11px; border-bottom: 1px solid #edf0f4; }
 .rt-talk-panel-title { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.rt-talk-panel-actions { display: inline-flex; align-items: center; gap: 6px; }
 .rt-talk-kicker { color: #8d96a3; font-size: 10px; font-weight: 700; letter-spacing: .1em; }
 .rt-talk-panel-title strong { color: #20242b; font-size: 15px; font-weight: 650; }
+.rt-talk-refresh { width: 25px; height: 25px; color: #87909b; border: 1px solid #e7ebf0; border-radius: 8px; background: #f7f8fa; font-size: 17px; line-height: 20px; cursor: pointer; }
+.rt-talk-refresh:hover { color: #326bc9; background: #eef4ff; }
 .rt-talk-close { width: 25px; height: 25px; color: #87909b; border: 1px solid #e7ebf0; border-radius: 8px; background: #f7f8fa; font-size: 18px; line-height: 20px; cursor: pointer; }
 .rt-talk-close:hover { color: #326bc9; background: #eef4ff; }
-.rt-talk-state { display: flex; align-items: center; gap: 7px; padding: 10px 17px 0; color: #89929d; font-size: 11px; }
+.rt-talk-state { display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 10px 17px 0; color: #89929d; font-size: 11px; }
+.rt-talk-state-meta { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .rt-talk-state-dot { width: 7px; height: 7px; border-radius: 50%; background: #f1b44c; box-shadow: 0 0 0 3px rgba(241,180,76,.15); }
+.rt-talk-state-dot.is-ok { background: #2abb72; box-shadow: 0 0 0 3px rgba(42,187,114,.15); }
+.rt-talk-state-dot.is-error { background: #df5a67; box-shadow: 0 0 0 3px rgba(223,90,103,.15); }
+.rt-talk-state-dot.is-stopped { background: #a5adb8; box-shadow: 0 0 0 3px rgba(165,173,184,.15); }
+.rt-talk-stop { min-width: 44px; padding: 4px 9px; color: #b54158; border: 1px solid #f0c7d0 !important; border-radius: 8px; background: #fff5f7 !important; font-size: 10px; line-height: 1.2; cursor: pointer; }
+.rt-talk-stop:hover:not(:disabled) { color: #96364b; background: #ffe9ee !important; }
+.rt-talk-stop:disabled { cursor: default; opacity: .45; }
 .rt-talk-message { min-height: 0; flex: 1 1 50%; padding: 14px 17px; overflow-y: auto; }
 .rt-talk-assistant { border-bottom: 1px solid #edf0f4; background: #fbfcfe; }
 .rt-talk-user { background: #ffffff; }

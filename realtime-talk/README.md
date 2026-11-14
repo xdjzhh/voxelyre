@@ -1,79 +1,122 @@
 # realtime-talk
 
-`realtime-talk` 是 Lingo Overlay 的 Qwen Realtime WebRTC 信令代理。当前版本只代理 SDP，不转发媒体流。
+`realtime-talk` is a server-controlled WebSocket relay for Qwen Omni Realtime.
+The browser never connects to Qwen directly; the backend owns the Qwen
+WebSocket and can close it through an authenticated HTTP endpoint.
 
-## 连接拓扑
-
-当前实现不是“前端到后端再到千问的一条 WebRTC”。实际拓扑是：
+## Topology
 
 ```text
-Chrome 悬浮窗 ──HTTP(SDP Offer)──> realtime-talk ──HTTP(SDP Offer)──> Qwen
-Chrome 悬浮窗 <─HTTP(SDP Answer)── realtime-talk <─HTTP(SDP Answer)── Qwen
-
-完成 SDP 交换后：
-
-Chrome 浏览器 <════════ WebRTC RTP 音频 + DataChannel 事件 ════════> Qwen
-                         （realtime-talk 不在媒体路径中）
+Browser extension -- WebSocket --> realtime-talk -- WebSocket --> Qwen
+        binary PCM + JSON                 API key stays here
 ```
 
-后端只负责：
+The browser sends binary mono PCM16 frames at 16 kHz upstream. The backend
+converts each frame to Qwen's `input_audio_buffer.append` event and forwards
+Qwen JSON events back to the browser. Model audio deltas are forwarded as JSON;
+the reference client plays the PCM16 deltas in an AudioContext.
 
-1. 保存 Qwen API Key；
-2. 接收浏览器生成的 SDP Offer；
-3. 使用工作空间绑定的 Qwen WebRTC 地址转发 Offer；
-4. 把 Qwen 的 SDP Answer 返回浏览器。
+## Endpoints
 
-这样做的好处是低延迟，并且不需要后端承载音频流。若要求音频必须经过后端，则需要后端分别建立两条 WebRTC 连接：浏览器↔后端、后端↔Qwen，再使用 `aiortc`、Pion 等实现 RTP/音频和 DataChannel 桥接；那是两个独立的 WebRTC 会话，不是一条连接。
+### Browser WebSocket
 
-## Qwen WebRTC 生命周期
+```text
+ws://127.0.0.1:8780/ws
+```
 
-1. 悬浮窗调用 `navigator.mediaDevices.getUserMedia({audio: true})`，取得麦克风轨道。
-2. 创建 `RTCPeerConnection`，添加音频轨道。
-3. 创建 DataChannel，用来发送 `session.update` 和接收模型事件。
-4. 调用 `createOffer()`，得到浏览器 SDP Offer。
-5. 将 Offer 原文以 `Content-Type: application/sdp` POST 到：
+The first browser message must be:
 
-   ```text
-   http://127.0.0.1:8780/api/webrtc/offer
-   ```
+```json
+{
+  "type": "session.start",
+  "token": "optional-shared-token",
+  "sampleRate": 16000,
+  "instructions": "你是当前视频场景下的口语练习助手。",
+  "vadType": "semantic_vad",
+  "silenceDurationMs": 600,
+  "modalities": ["text", "audio"],
+  "inputAudioTranscription": true
+}
+```
 
-6. `realtime-talk` 使用服务端 API Key 调用 Qwen：
+The server returns `session.accepted` with a server-generated `sessionId`,
+then forwards Qwen's `session.created` and `session.updated` events. After the
+custom `session.ready` event arrives, send binary PCM16 frames. Control frames
+are JSON; supported client events are `session.stop`, `session.ping`,
+`response.cancel`, `response.create`, and `conversation.item.create`.
 
-   ```text
-   https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/api/v1/webrtc/realtime?model=qwen3.8-omni-flash-realtime
-   ```
+### Force-close endpoint
 
-7. 后端返回 Qwen 的 SDP Answer，浏览器调用 `setRemoteDescription()`。
-8. 连接建立后，浏览器通过 RTP 持续发送麦克风音频；Qwen 的语音回复通过远端音频轨道返回。
-9. DataChannel 中发送会话配置：输出模态、音色、语义 VAD、场景概要，以及可选的输入音频转写配置。
-10. 监听 `input_audio_buffer.speech_started`、`input_audio_buffer.speech_stopped`、`response.audio_transcript.delta`、`response.done` 等事件。
-11. 对话结束时停止本地媒体轨道并关闭 `RTCPeerConnection`。
+```text
+DELETE http://127.0.0.1:8780/api/ws/sessions/{sessionId}
+```
 
-WebRTC 模式使用服务端 VAD，不需要浏览器手动发送 `input_audio_buffer.append`、`commit` 或 `response.create`。如果需要“按住说话、松开提交”的手动模式，应改用 WebSocket。
+The endpoint requires the server-only admin token as:
 
-## 启动
+```text
+X-Realtime-Talk-Admin-Token: <admin-token>
+```
 
-PowerShell 示例：
+This endpoint closes both the server-owned Qwen WebSocket and the browser
+WebSocket. It is a real server-side close, not a browser advisory signal.
+Never put the admin token in the open-source extension.
+
+Every accepted browser connection prints a dedicated `sessionId` in the
+server terminal. The log includes the force-close URL, so an abandoned
+session can be removed from PowerShell without reconnecting the extension:
 
 ```powershell
-cd D:\VideoDownload\realtime-talk
-$env:DASHSCOPE_API_KEY = "sk-..."
-$env:QWEN_WORKSPACE_ID = "..."
-$env:QWEN_REALTIME_REGION = "cn-beijing"
-python server.py
+$sessionId = "paste-the-sessionId-from-the-server-log"
+$adminToken = "the-REALTIME_TALK_ADMIN_TOKEN-value-from-.env"
+Invoke-RestMethod `
+  -Method Delete `
+  -Uri "http://127.0.0.1:8780/api/ws/sessions/$sessionId" `
+  -Headers @{ "X-Realtime-Talk-Admin-Token" = $adminToken }
 ```
 
-检查：
+The response contains `serverClosedQwenConnection: true` when the server
+closed both the Qwen WebSocket and the browser WebSocket.
+
+### Health
 
 ```text
 GET http://127.0.0.1:8780/health
 ```
 
-## 与官方文档的对应关系
+## Configuration
 
-- Qwen WebRTC 地址和 SDP 交换：
-  https://help.aliyun.com/en/model-studio/best-practice-webrtc-omni-realtime
-- Qwen 实时协议与事件：
-  https://help.aliyun.com/zh/model-studio/realtime
-- 客户端 `session.update` 和音频/VAD 参数：
-  https://help.aliyun.com/zh/model-studio/client-events
+The server automatically loads `realtime-talk/.env` at startup. Existing
+process environment variables take precedence. `.env.example` is only a
+template and is never loaded automatically.
+
+```powershell
+cd D:\VideoDownload\realtime-talk
+Copy-Item .env.example .env
+
+# Edit .env and fill in the credentials before starting the service.
+# The .env file is ignored by Git.
+
+# Process variables, when set, override values from .env.
+# For example: $env:REALTIME_TALK_MAX_SESSION_SECONDS = "60"
+
+python server.py
+```
+
+Set `REALTIME_TALK_MAX_SESSION_SECONDS=0` to disable the application timeout.
+Set it to `60` for a one-minute server-controlled session limit.
+
+## Install
+
+```powershell
+pip install -r requirements.txt
+```
+
+`browser-client.example.js` is a reference client. It captures microphone
+audio through AudioWorklet, sends binary PCM over WebSocket, and calls the
+force-close endpoint when its `close()` method is used.
+
+## Official Qwen references
+
+- [Qwen Omni Realtime WebSocket](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access)
+- [Qwen Realtime client events](https://help.aliyun.com/zh/model-studio/client-events)
+- [Qwen Realtime model overview](https://help.aliyun.com/zh/model-studio/realtime)
