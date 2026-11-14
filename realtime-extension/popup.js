@@ -38,6 +38,9 @@ const LOGIN_URL = "https://www.trylingolens.com/login";
 $("modeSelect").onchange = () => sendTab({ type: "ACTIVATE_MODE", mode: $("modeSelect").value });
 $("btnStop").onclick = () => sendTab({ type: "STOP_CURRENT" });
 $("btnSettings").onclick = () => chrome.runtime.openOptionsPage();
+$('realtimeTalkModel').onchange = () => {
+  chrome.storage.local.set({ realtimeTalkModel: $('realtimeTalkModel').value }).catch(() => {});
+};
 $("loginLink").onclick = (event) => {
   event.preventDefault();
   chrome.tabs.create({ url: LOGIN_URL });
@@ -95,6 +98,13 @@ async function refresh() {
     statusDot.classList.remove("active");
   }
 }
+
+chrome.storage.local.get({ realtimeTalkModel: "qwen3.8-omni-flash-realtime" }).then(({ realtimeTalkModel }) => {
+  const select = $('realtimeTalkModel');
+  if (select && Array.from(select.options).some((option) => option.value === realtimeTalkModel)) {
+    select.value = realtimeTalkModel;
+  }
+}).catch(() => {});
 
 refresh();
 setInterval(refresh, 1500);
