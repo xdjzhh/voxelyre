@@ -33,8 +33,6 @@ const ASR_STATE_NAMES = {
 };
 // 与 immersive 的账号入口保持相同的“点击后打开登录页”行为。
 // 项目当前没有独立账号配置，登录地址集中在此处，后续可直接替换。
-const LOGIN_URL = "https://www.trylingolens.com/login";
-
 $("modeSelect").onchange = () => sendTab({ type: "ACTIVATE_MODE", mode: $("modeSelect").value });
 $("btnStop").onclick = () => sendTab({ type: "STOP_CURRENT" });
 $("btnSettings").onclick = () => chrome.runtime.openOptionsPage();
@@ -43,7 +41,7 @@ $('realtimeTalkModel').onchange = () => {
 };
 $("loginLink").onclick = (event) => {
   event.preventDefault();
-  chrome.tabs.create({ url: LOGIN_URL });
+  void send({ type: "AUTH_OPEN_LOGIN" });
 };
 $("btnAutoScroll").onclick = async () => {
   const state = await send({ type: "GET_STATUS" });
@@ -69,6 +67,19 @@ $("btnLogsToggle").onclick = () => {
 
 async function refresh() {
   const st = await send({ type: "GET_STATUS" });
+  const auth = await send({ type: "GET_AUTH_STATE" });
+  const accountLabel = $("accountLabel");
+  if (accountLabel) {
+    const user = auth?.user;
+    accountLabel.textContent = auth?.loggedIn
+      ? (user?.displayName || user?.username || "已登录")
+      : "未登录";
+  }
+  const loginLink = $("loginLink");
+  if (loginLink) {
+    loginLink.title = auth?.loggedIn ? "已登录" : "点击登录";
+    loginLink.dataset.authenticated = String(Boolean(auth?.loggedIn));
+  }
   const asrState = String(st?.asrState || "idle").toLowerCase();
   if (st) {
     $("asrState").textContent = ASR_STATE_NAMES[asrState] || "运行状态";

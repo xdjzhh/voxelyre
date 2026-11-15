@@ -6,6 +6,210 @@ importScripts("local-asr/transport.js");
 
 const DEFAULT_ASR_WS = "ws://127.0.0.1:8765/ws";
 
+// ---------- 账号认证 ----------
+// 登录地址和 API 基地址集中配置，后续替换服务端时只需修改这里。
+const AUTH_LOGIN_URL = "https://www.trylingolens.com/login";
+const AUTH_API_BASE = "https://www.trylingolens.com";
+const AUTH_REFRESH_PATH = "/api/auth/refresh";
+const AUTH_STORAGE_KEY = "realtimeAuthState";
+const AUTH_PAGE_HOST = "https://www.trylingolens.com/*";
+const AUTH_POLL_MS = 1500;
+const AUTH_POLL_MAX_MS = 10 * 60 * 1000;
+const AUTH_REFRESH_INTERVAL_MS = 8 * 60 * 1000;
+let authLoginTabId = null;
+let authPollTimer = null;
+let authPollStartedAt = 0;
+let authRefreshPromise = null;
+
+function normalizeAuthState(value) {
+  const source = value?.state && typeof value.state === "object" ? value.state : value;
+  if (!source || typeof source !== "object") return null;
+  const token = String(source.token || source.accessToken || "").trim();
+  const refreshToken = String(source.refreshToken || "").trim();
+  if (!token && !refreshToken) return null;
+  return {
+    token,
+    refreshToken,
+    user: source.user && typeof source.user === "object" ? source.user : null,
+    deviceId: String(source.deviceId || "").trim(),
+    updatedAt: Number(source.updatedAt || 0) || 0,
+    refreshedAt: Number(source.refreshedAt || 0) || 0,
+  };
+}
+
+function publicAuthState(state) {
+  const user = state?.user && typeof state.user === "object" ? state.user : null;
+  return {
+    loggedIn: Boolean(state?.token || state?.refreshToken),
+    user: user ? {
+      id: user.id ?? null,
+      username: user.username || user.email || "",
+      displayName: user.displayName || user.nickname || user.username || user.email || "",
+      email: user.email || "",
+    } : null,
+    refreshedAt: Number(state?.refreshedAt || 0) || 0,
+  };
+}
+
+async function readAuthState() {
+  const result = await chrome.storage.local.get(AUTH_STORAGE_KEY);
+  return normalizeAuthState(result[AUTH_STORAGE_KEY]) || null;
+}
+
+async function writeAuthState(next) {
+  const normalized = normalizeAuthState(next);
+  if (!normalized) return null;
+  const state = {
+    ...normalized,
+    updatedAt: Date.now(),
+    refreshedAt: Number(next.refreshedAt || 0) || Date.now(),
+  };
+  await chrome.storage.local.set({ [AUTH_STORAGE_KEY]: state });
+  return state;
+}
+
+async function clearAuthState(reason = "clear") {
+  await chrome.storage.local.remove(AUTH_STORAGE_KEY);
+  addLog(`账号状态已清理: ${reason}`);
+}
+
+async function saveAuthFromPage(value) {
+  const pageAuth = normalizeAuthState(value?.auth ?? value);
+  if (!pageAuth) return false;
+  const previous = await readAuthState();
+  const sameUser = JSON.stringify(previous?.user || null) === JSON.stringify(pageAuth.user || null);
+  if (previous
+      && previous.token === pageAuth.token
+      && previous.refreshToken === pageAuth.refreshToken
+      && previous.deviceId === pageAuth.deviceId
+      && sameUser) {
+    stopAuthPagePolling();
+    return true;
+  }
+  await writeAuthState({
+    ...previous,
+    ...pageAuth,
+    refreshedAt: Date.now(),
+  });
+  stopAuthPagePolling();
+  addLog(`账号登录状态已同步${pageAuth.user?.username ? `: ${pageAuth.user.username}` : ""}`);
+  return true;
+}
+
+function requestAuthPageState(tabId = authLoginTabId) {
+  if (!Number.isInteger(tabId)) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    chrome.tabs.sendMessage(tabId, { type: "AUTH_READ_PAGE_STATE" }, (response) => {
+      void chrome.runtime.lastError;
+      if (response?.auth || response?.token || response?.refreshToken) {
+        void saveAuthFromPage(response).then(
+          () => resolve(response),
+          () => resolve(response),
+        );
+      } else {
+        resolve(response || null);
+      }
+    });
+  });
+}
+
+function stopAuthPagePolling() {
+  if (authPollTimer) clearInterval(authPollTimer);
+  authPollTimer = null;
+  authPollStartedAt = 0;
+}
+
+function startAuthPagePolling(tabId) {
+  stopAuthPagePolling();
+  authLoginTabId = Number.isInteger(tabId) ? tabId : null;
+  if (authLoginTabId === null) return;
+  authPollStartedAt = Date.now();
+  requestAuthPageState(authLoginTabId);
+  authPollTimer = setInterval(() => {
+    if (Date.now() - authPollStartedAt > AUTH_POLL_MAX_MS) {
+      stopAuthPagePolling();
+      return;
+    }
+    requestAuthPageState(authLoginTabId);
+  }, AUTH_POLL_MS);
+}
+
+async function syncAuthFromOpenTabs() {
+  const tabs = await chrome.tabs.query({ url: [AUTH_PAGE_HOST] });
+  await Promise.all(tabs
+    .filter((tab) => Number.isInteger(tab.id))
+    .map((tab) => requestAuthPageState(tab.id)));
+}
+
+async function refreshAuthState(force = false) {
+  if (authRefreshPromise) return authRefreshPromise;
+  const current = await readAuthState();
+  if (!current?.refreshToken) return current;
+  if (!force && current.refreshedAt && Date.now() - current.refreshedAt < AUTH_REFRESH_INTERVAL_MS) return current;
+  authRefreshPromise = (async () => {
+    const deviceId = current.deviceId
+      || (globalThis.crypto?.randomUUID
+        ? globalThis.crypto.randomUUID()
+        : `rt-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    try {
+      const response = await fetch(`${AUTH_API_BASE}${AUTH_REFRESH_PATH}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "include",
+        body: JSON.stringify({ refreshToken: current.refreshToken, deviceId }),
+      });
+      if (response.status === 401 || response.status === 403) {
+        await clearAuthState(`refresh-${response.status}`);
+        return null;
+      }
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const payload = await response.json();
+      const next = normalizeAuthState({
+        token: payload.token,
+        refreshToken: payload.refreshToken || current.refreshToken,
+        user: payload.user || current.user,
+        deviceId: payload.deviceId || deviceId,
+      });
+      if (!next) throw new Error("refresh response missing token");
+      return await writeAuthState({ ...next, refreshedAt: Date.now() });
+    } catch (error) {
+      addLog(`账号 token 刷新失败: ${error.message || error}`);
+      return current;
+    } finally {
+      authRefreshPromise = null;
+    }
+  })();
+  return authRefreshPromise;
+}
+
+async function getAuthStateForPopup() {
+  await syncAuthFromOpenTabs();
+  const state = await refreshAuthState(false);
+  return publicAuthState(state || await readAuthState());
+}
+
+async function openAuthLoginTab() {
+  const tabs = await chrome.tabs.query({ url: [AUTH_PAGE_HOST] });
+  const existing = tabs.find((tab) => /\/login(?:[/?#]|$)/i.test(tab.url || ""));
+  if (existing?.id) {
+    await chrome.tabs.update(existing.id, { active: true });
+    startAuthPagePolling(existing.id);
+    return existing.id;
+  }
+  const tab = await chrome.tabs.create({ url: AUTH_LOGIN_URL });
+  if (tab?.id) startAuthPagePolling(tab.id);
+  return tab?.id ?? null;
+}
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (tabId === authLoginTabId && changeInfo.status === "complete") requestAuthPageState(tabId);
+});
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabId !== authLoginTabId) return;
+  authLoginTabId = null;
+  stopAuthPagePolling();
+});
+
 let stats = { A: { chunks: 0, bytes: 0 }, B: { chunks: 0, bytes: 0 } };
 let logs = [];
 let asrMap = {};
@@ -623,6 +827,43 @@ async function onMediaRequest(details) {
 // ---------- popup / content 消息 ----------
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
+
+  if (message.type === "AUTH_OPEN_LOGIN") {
+    openAuthLoginTab()
+      .then((tabId) => sendResponse({ ok: true, tabId }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "GET_AUTH_STATE") {
+    getAuthStateForPopup()
+      .then((state) => sendResponse(state))
+      .catch((error) => sendResponse({ loggedIn: false, user: null, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "AUTH_REFRESH") {
+    refreshAuthState(true)
+      .then(async (state) => sendResponse({ ok: Boolean(state), ...publicAuthState(state || await readAuthState()) }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "AUTH_LOGOUT") {
+    stopAuthPagePolling();
+    authLoginTabId = null;
+    clearAuthState("logout")
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "AUTH_PAGE_STATE") {
+    saveAuthFromPage(message.auth ?? message)
+      .then((ok) => sendResponse({ ok }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
 
   if (message.type === "A_LOG" || message.type === "B_LOG") {
     addLog(message.msg || "");

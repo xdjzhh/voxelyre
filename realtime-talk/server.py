@@ -11,9 +11,12 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import os
+import sys
 import time
 import uuid
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,13 +27,40 @@ from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconne
 from fastapi.middleware.cors import CORSMiddleware
 
 
-logging.basicConfig(level=os.getenv("REALTIME_TALK_LOG_LEVEL", "INFO"))
+ROOT = Path(__file__).resolve().parent
+LOG_DIR = ROOT / "logs"
+LOG_DIR.mkdir(parents=True, exist_ok=True)
+LOG_FILE = LOG_DIR / "realtime-talk.log"
+
+# Keep logs visible in the terminal and persist them for post-mortem debugging.
+logging.basicConfig(
+    level=os.getenv("REALTIME_TALK_LOG_LEVEL", "INFO"),
+    format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    handlers=[
+        logging.StreamHandler(),
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+    ],
+)
 logger = logging.getLogger("realtime-talk")
+
+
+def pcm16_levels(data: bytes) -> tuple[float, float]:
+    """Return RMS and peak for a little-endian mono PCM16 frame."""
+    if not data or len(data) < 2:
+        return 0.0, 0.0
+    values = array("h")
+    values.frombytes(data[: len(data) - (len(data) % 2)])
+    if sys.byteorder != "little":
+        values.byteswap()
+    if not values:
+        return 0.0, 0.0
+    peak = max(abs(value) for value in values) / 32768.0
+    rms = math.sqrt(sum(value * value for value in values) / len(values)) / 32768.0
+    return rms, peak
 
 # Load only the real local environment file. `.env.example` is intentionally
 # ignored so a template or checked-in example can never become a credential
 # source by accident. Existing process variables take precedence.
-ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env", override=False)
 
 MODEL = os.getenv("QWEN_REALTIME_MODEL", "qwen3.8-omni-flash-realtime").strip()
@@ -111,6 +141,29 @@ class RealtimeSession:
     close_reason: str | None = None
     send_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     close_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    audio_frames: int = 0
+    audio_bytes: int = 0
+    first_audio_at: float | None = None
+    last_audio_at: float | None = None
+    last_audio_rms: float = 0.0
+    last_audio_peak: float = 0.0
+    qwen_event_counts: dict[str, int] = field(default_factory=dict)
+
+    def diagnostics(self) -> dict[str, object]:
+        now = time.time()
+        return {
+            "sessionId": self.session_id[:8],
+            "audioFrames": self.audio_frames,
+            "audioBytes": self.audio_bytes,
+            "audioAgeMs": (
+                round((now - self.last_audio_at) * 1000)
+                if self.last_audio_at is not None else None
+            ),
+            "audioRms": round(self.last_audio_rms, 6),
+            "audioPeak": round(self.last_audio_peak, 6),
+            "qwenEvents": dict(self.qwen_event_counts),
+            "closeReason": self.close_reason,
+        }
 
     async def send_browser_json(self, payload: dict[str, Any]) -> None:
         async with self.send_lock:
@@ -173,6 +226,7 @@ async def send_error(websocket: WebSocket, message: str, code: str = "realtime_e
 
 @app.get("/health")
 async def health() -> dict[str, object]:
+    sessions = [session.diagnostics() for session in SESSIONS.values()]
     return {
         "ok": True,
         "service": "realtime-talk",
@@ -183,6 +237,7 @@ async def health() -> dict[str, object]:
         "apiKeyConfigured": bool(API_KEY),
         "activeSessions": len(SESSIONS),
         "maxSessionSeconds": MAX_SESSION_SECONDS,
+        "sessions": sessions,
     }
 
 
@@ -200,8 +255,33 @@ async def relay_qwen_to_browser(session: RealtimeSession) -> None:
                 continue
 
             event_type = event.get("type") if isinstance(event, dict) else None
+            if event_type:
+                session.qwen_event_counts[event_type] = session.qwen_event_counts.get(event_type, 0) + 1
             if event_type != "response.audio.delta":
-                logger.info("qwen event id=%s type=%s", session.session_id, event_type)
+                logger.info("qwen event id=%s type=%s", session.session_id[:8], event_type)
+            elif session.qwen_event_counts.get(event_type, 0) == 1:
+                logger.info("qwen audio response started id=%s", session.session_id[:8])
+            if event_type in {
+                "conversation.item.input_audio_transcription.delta",
+                "conversation.item.input_audio_transcription.completed",
+                "response.audio_transcript.delta",
+                "response.audio_transcript.done",
+                "response.output_text.delta",
+                "response.output_text.done",
+            }:
+                text = event.get("delta") or event.get("transcript") or event.get("text") or ""
+                logger.info("qwen text id=%s type=%s text=%r", session.session_id[:8], event_type, str(text)[:500])
+            elif event_type in {
+                "input_audio_buffer.speech_started",
+                "input_audio_buffer.speech_stopped",
+                "input_audio_buffer.committed",
+                "response.created",
+                "response.done",
+            }:
+                detail = event.get("response") or event.get("item") or {}
+                logger.info("qwen turn id=%s type=%s detail=%s", session.session_id[:8], event_type, str(detail)[:800])
+            elif event_type == "error":
+                logger.error("qwen error id=%s payload=%s", session.session_id[:8], str(event)[:2000])
             await session.send_browser_json(event)
 
             if event_type == "session.created":
@@ -229,6 +309,22 @@ async def relay_browser_to_qwen(session: RealtimeSession) -> None:
         if audio is not None:
             if len(audio) > MAX_AUDIO_FRAME_BYTES:
                 raise ValueError(f"audio frame exceeds {MAX_AUDIO_FRAME_BYTES} bytes")
+            now = time.time()
+            session.audio_frames += 1
+            session.audio_bytes += len(audio)
+            session.first_audio_at = session.first_audio_at or now
+            session.last_audio_at = now
+            session.last_audio_rms, session.last_audio_peak = pcm16_levels(audio)
+            if session.audio_frames == 1 or session.audio_frames % 50 == 0:
+                logger.info(
+                    "browser audio id=%s frames=%d bytes=%d lastFrameBytes=%d rms=%.6f peak=%.6f",
+                    session.session_id[:8],
+                    session.audio_frames,
+                    session.audio_bytes,
+                    len(audio),
+                    session.last_audio_rms,
+                    session.last_audio_peak,
+                )
             await session.qwen.send(
                 json_text(
                     {
@@ -251,7 +347,15 @@ async def relay_browser_to_qwen(session: RealtimeSession) -> None:
             continue
 
         event_type = client_event.get("type")
+        if event_type == "client.log":
+            logger.info(
+                "browser log id=%s %s",
+                session.session_id[:8],
+                str(client_event.get("message") or "")[:1000],
+            )
+            continue
         if event_type == "session.stop":
+            logger.info("browser requested stop id=%s reason=%s", session.session_id[:8], client_event.get("reason"))
             await session.close(str(client_event.get("reason") or "client_stop"))
             return
         if event_type == "session.ping":

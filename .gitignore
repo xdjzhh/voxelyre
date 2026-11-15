@@ -40,7 +40,11 @@ realtime-extension/local-asr/model/*.onnx
 *.mp4
 *.mkv
 *.webm
+*.log
 
 # External/reference projects kept outside this repository history
 immersive-translate/
 mp4box.js/
+LanguageResourcesFront/
+LanguageResourcesBackend/
+logs/

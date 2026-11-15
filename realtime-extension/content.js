@@ -70,8 +70,16 @@ let talkSessionId = null;
 let talkReady = false;
 let talkClosing = false;
 let talkExpectedClose = false;
+let talkSessionStartSent = false;
+let talkAudioChunks = 0;
+let talkAudioBytes = 0;
+let talkBlockedAudioChunks = 0;
+let talkAudioLastLogAt = 0;
 const TALK_WS_URL = "ws://127.0.0.1:8780/ws";
 let suppressWordClickUntil = 0;
+let suppressSubtitleLineClickUntil = 0;
+let wordExplainPanel = null;
+let wordExplainAnchor = null;
 let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕时间换算
 
 // 当前视频会话的纯文本字幕历史。只保存时间戳、segmentId 和纯文本，
@@ -124,14 +132,24 @@ function appendTranscriptRecord(j, startSec, endSec) {
   const key = `${subtitleSessionKey}:${j.segmentId}`;
   if (transcriptState.historyKeys.has(key)) return;
   transcriptState.historyKeys.add(key);
+  const start = Number(startSec.toFixed(3));
+  const end = Number(endSec.toFixed(3));
   const record = {
     segmentId: j.segmentId,
-    start: Number(startSec.toFixed(3)),
-    end: Number(endSec.toFixed(3)),
+    start,
+    end,
     text,
     mode: currentMode,
   };
-  transcriptState.historyRecords.push(record);
+  // A seek can restart ASR with a new segmentId on the same timeline.
+  // Keep the newest overlapping record so replay cannot render it twice.
+  const duplicateIndex = transcriptState.historyRecords.findIndex((previous) => (
+    previous.mode === record.mode
+    && Math.abs(Number(previous.start) - start) < 0.75
+    && Math.max(Number(previous.start), start) <= Math.min(Number(previous.end), end) + 0.25
+  ));
+  if (duplicateIndex >= 0) transcriptState.historyRecords[duplicateIndex] = record;
+  else transcriptState.historyRecords.push(record);
   transcriptState.historyRecords.sort((a, b) => a.start - b.start);
 }
 
@@ -224,8 +242,14 @@ function setTalkState(text, kind = "connecting") {
 }
 
 function talkLog(message, detail = undefined) {
-  if (detail === undefined) console.info(`[Lingo][talk] ${message}`);
-  else console.info(`[Lingo][talk] ${message}`, detail);
+  const line = detail === undefined
+    ? `[Lingo][talk] ${message}`
+    : `[Lingo][talk] ${message} ${JSON.stringify(detail)}`;
+  console.info(line, detail);
+  try { chrome.runtime.sendMessage({ type: "A_LOG", msg: line }); } catch (_error) {}
+  if (talkSessionStartSent && talkWs?.readyState === WebSocket.OPEN && !talkClosing) {
+    try { talkWs.send(JSON.stringify({ type: "client.log", message: line })); } catch (_error) {}
+  }
 }
 
 function setTalkMessage(role, text, append = false) {
@@ -281,6 +305,13 @@ async function stopTalkSession(reason = "client_stop", statusText = "已停止")
   talkLog("stopping", { reason });
   talkClosing = true;
   talkReady = false;
+  talkSessionStartSent = false;
+  talkLog("stop requested", {
+    reason,
+    audioChunks: talkAudioChunks,
+    audioBytes: talkAudioBytes,
+    blockedAudioChunks: talkBlockedAudioChunks,
+  });
   talkExpectedClose = true;
   const ws = talkWs;
   try {
@@ -305,19 +336,26 @@ function handleTalkEvent(event) {
   if (type !== "response.audio.delta") talkLog(`event ${type}`);
   if (type === "session.accepted") {
     talkSessionId = event.sessionId || null;
+    talkLog("session accepted", { sessionId: talkSessionId });
     setTalkState("服务已连接，等待模型", "connecting");
     return;
   }
   if (type === "session.created") {
+    talkLog("qwen session created");
     setTalkState("模型会话已建立", "connecting");
     return;
   }
   if (type === "session.updated") {
+    talkLog("qwen session updated; waiting for ready gate");
     setTalkState("模型配置完成", "connecting");
     return;
   }
   if (type === "session.ready") {
     talkReady = true;
+    talkLog("audio gate opened", {
+      audioChunks: talkAudioChunks,
+      blockedAudioChunks: talkBlockedAudioChunks,
+    });
     setTalkState("已连接，可以说话", "ok");
     return;
   }
@@ -347,6 +385,7 @@ function handleTalkEvent(event) {
     return;
   }
   if (type === "error") {
+    talkLog("server error event", event.error || event);
     setTalkState("连接失败", "error");
     setTalkMessage("assistant", talkEventText(event) || "实时对话服务返回错误。", false);
   }
@@ -355,6 +394,12 @@ function handleTalkEvent(event) {
 async function startTalkSession() {
   if (talkWs && (talkWs.readyState === WebSocket.OPEN || talkWs.readyState === WebSocket.CONNECTING)) return;
   const dialog = createTalkPanel();
+  talkAudioChunks = 0;
+  talkAudioBytes = 0;
+  talkBlockedAudioChunks = 0;
+  talkAudioLastLogAt = 0;
+  talkSessionStartSent = false;
+  talkLog("starting session", { url: TALK_WS_URL });
   setTalkState("正在连接", "connecting");
   setTalkMessage("assistant", "正在连接本地实时对话服务……");
   setTalkMessage("user", "麦克风开启后，你说的话会显示在这里。");
@@ -377,6 +422,7 @@ async function startTalkSession() {
         modalities: ["text", "audio"],
         inputAudioTranscription: true,
       }));
+      talkSessionStartSent = true;
     };
     ws.onmessage = ({ data }) => {
       if (typeof data !== "string") return;
@@ -395,6 +441,7 @@ async function startTalkSession() {
       talkWs = null;
       talkSessionId = null;
       talkReady = false;
+      talkSessionStartSent = false;
       cleanupTalkMedia();
       talkExpectedClose = false;
       if (!expected) {
@@ -408,12 +455,20 @@ async function startTalkSession() {
     talkStream = await navigator.mediaDevices.getUserMedia({
       audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
+    talkLog("getUserMedia success", {
+      tracks: talkStream.getAudioTracks().map((track) => ({
+        enabled: track.enabled,
+        readyState: track.readyState,
+        settings: track.getSettings?.() || {},
+      })),
+    });
     if (!talkWs || talkExpectedClose || dialog.hidden) {
       cleanupTalkMedia();
       return;
     }
     talkAudioContext = new AudioContext();
     await talkAudioContext.resume();
+    talkLog("audio context ready", { sampleRate: talkAudioContext.sampleRate, state: talkAudioContext.state });
     await talkAudioContext.audioWorklet.addModule(chrome.runtime.getURL("talk-pcm-worklet.js"));
     if (!talkWs || talkExpectedClose || dialog.hidden) {
       cleanupTalkMedia();
@@ -425,7 +480,32 @@ async function startTalkSession() {
     silent.gain.value = 0;
     source.connect(talkWorkletNode).connect(silent).connect(talkAudioContext.destination);
     talkWorkletNode.port.onmessage = ({ data }) => {
-      if (talkReady && talkWs?.readyState === WebSocket.OPEN) talkWs.send(data);
+      const bytes = data?.byteLength || 0;
+      if (!bytes) return;
+      talkAudioChunks += 1;
+      talkAudioBytes += bytes;
+      const canSend = talkReady && talkWs?.readyState === WebSocket.OPEN;
+      if (!canSend) {
+        talkBlockedAudioChunks += 1;
+        if (talkBlockedAudioChunks === 1) {
+          talkLog("PCM generated but blocked by audio gate", {
+            ready: talkReady,
+            wsState: talkWs?.readyState ?? "none",
+            bytes,
+          });
+        }
+        return;
+      }
+      talkWs.send(data);
+      const now = Date.now();
+      if (talkAudioChunks === 1 || now - talkAudioLastLogAt >= 1000) {
+        talkAudioLastLogAt = now;
+        talkLog("PCM sent", {
+          chunks: talkAudioChunks,
+          bytes: talkAudioBytes,
+          lastFrameBytes: bytes,
+        });
+      }
     };
   } catch (error) {
     const message = `连接失败：${error?.message || error}`;
@@ -511,6 +591,10 @@ function clearWordSelection(line) {
   line?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
 }
 
+function clearAllWordSelection() {
+  rtList?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
+}
+
 function selectWordRange(anchor, target) {
   const line = anchor?.closest(".rt-line");
   if (!line || !target || target.closest(".rt-line") !== line) return [];
@@ -527,9 +611,67 @@ function selectWordRange(anchor, target) {
   return selected;
 }
 
+function positionWordExplainPanel() {
+  if (!wordExplainPanel || wordExplainPanel.hidden || !wordExplainAnchor?.isConnected) return;
+  const anchorRect = wordExplainAnchor.getBoundingClientRect();
+  const panelWidth = wordExplainPanel.offsetWidth || 320;
+  const panelHeight = wordExplainPanel.offsetHeight || 132;
+  const edgeGap = 10;
+  let left = Math.min(anchorRect.left, window.innerWidth - panelWidth - edgeGap);
+  let top = anchorRect.bottom + edgeGap;
+  if (top + panelHeight > window.innerHeight - edgeGap) top = anchorRect.top - panelHeight - edgeGap;
+  wordExplainPanel.style.left = `${Math.max(edgeGap, left)}px`;
+  wordExplainPanel.style.top = `${Math.max(edgeGap, top)}px`;
+}
+
+function closeWordExplainPanel() {
+  if (!wordExplainPanel) return;
+  wordExplainPanel.hidden = true;
+  wordExplainAnchor = null;
+}
+
+function showWordExplainPanel(words) {
+  const anchor = words?.find((word) => word?.isConnected);
+  if (!anchor) return;
+  if (!wordExplainPanel) {
+    wordExplainPanel = document.createElement("section");
+    wordExplainPanel.className = "rt-word-explain-panel";
+    wordExplainPanel.setAttribute("role", "dialog");
+    wordExplainPanel.setAttribute("aria-label", "翻译与解释");
+    wordExplainPanel.hidden = true;
+    wordExplainPanel.innerHTML = `
+      <div class="rt-word-explain-header">
+        <strong>翻译与解释</strong>
+        <span>右键关闭</span>
+      </div>
+      <div class="rt-word-explain-body" aria-live="polite"></div>
+    `;
+    document.body.appendChild(wordExplainPanel);
+  }
+  wordExplainAnchor = anchor;
+  wordExplainPanel.hidden = false;
+  positionWordExplainPanel();
+}
+
+document.addEventListener("contextmenu", (event) => {
+  if (!wordExplainPanel || wordExplainPanel.hidden) return;
+  const isInsideFloatingUi = panel?.contains(event.target) || wordExplainPanel.contains(event.target);
+  if (!isInsideFloatingUi) return;
+  closeWordExplainPanel();
+  clearAllWordSelection();
+  event.preventDefault();
+  event.stopPropagation();
+}, true);
+window.addEventListener("resize", positionWordExplainPanel);
+window.addEventListener("scroll", positionWordExplainPanel, true);
+
 function queryWordTag(wordTag) {
   const info = getWordInfo(wordTag);
   if (!info) return;
+  // 单击也沿用连续多选的选中态，让当前查询词保持可见高亮。
+  closeWordExplainPanel();
+  selectWordRange(wordTag, wordTag);
+  showWordExplainPanel([wordTag]);
   querySubtitleDatabase({ ...info, selectionMode: "single" });
 }
 
@@ -538,6 +680,8 @@ function setupWordSelection(root) {
     if (event.button !== 0) return;
     const anchor = event.target.closest(".rt-word");
     if (!anchor || !root.contains(anchor)) return;
+    suppressSubtitleLineClickUntil = Date.now() + 2000;
+    closeWordExplainPanel();
 
     const state = {
       anchor,
@@ -551,6 +695,7 @@ function setupWordSelection(root) {
     const activate = () => {
       if (state.active) return;
       state.active = true;
+      suppressSubtitleLineClickUntil = Date.now() + 2000;
       state.selected = selectWordRange(state.anchor, state.current);
       window.getSelection()?.removeAllRanges();
     };
@@ -561,6 +706,7 @@ function setupWordSelection(root) {
     };
     const onMove = (moveEvent) => {
       if (moveEvent.pointerId !== state.pointerId) return;
+      suppressSubtitleLineClickUntil = Date.now() + 2000;
       const dx = moveEvent.clientX - event.clientX;
       const dy = moveEvent.clientY - event.clientY;
       if (!state.active && Math.hypot(dx, dy) > 4) activate();
@@ -588,6 +734,7 @@ function setupWordSelection(root) {
         words: infos.map((info) => info.word),
         selectionMode: "multi",
       });
+      showWordExplainPanel(state.selected);
     };
 
     state.timer = setTimeout(activate, 280);
@@ -685,6 +832,7 @@ function injectOverlay() {
     minimize.textContent = panel.classList.contains("collapsed") ? "+" : "−";
   });
   panel.querySelector(".rt-close").addEventListener("click", () => {
+    closeWordExplainPanel();
     void stopTalkSession("overlay_close");
     chrome.storage.local.remove("rtMode").catch(() => {});
     void discardTranscriptSession(transcriptState, "overlay-close");
@@ -727,10 +875,36 @@ function querySubtitleDatabase(payload) {
 }
 
 // 字幕渲染：同 segmentId 替换（partial 修正不堆叠）；带视频内起始时间，点击跳转
+function removeOverlappingAsrLines(startSec, endSec, id) {
+  if (!isAsrMode(currentMode) || !rtList) return;
+  const currentPrefix = `seg-${subtitleSessionKey}-`;
+  for (const line of Array.from(rtList.children)) {
+    const existingId = line.dataset.seg || "";
+    if (!existingId || existingId === id || existingId.startsWith(currentPrefix)) continue;
+    const existingStart = Number(line.dataset.start);
+    const existingEnd = Number(line.dataset.end || line.dataset.start);
+    if (!Number.isFinite(existingStart) || !Number.isFinite(existingEnd)) continue;
+    const overlaps = Math.abs(existingStart - startSec) < 0.75
+      && Math.max(existingStart, startSec) <= Math.min(existingEnd, endSec) + 0.25;
+    if (overlaps) {
+      dbg("drop-overlapping-asr-line", { old: existingId, next: id, start: Number(startSec.toFixed(3)) });
+      line.remove();
+    }
+  }
+}
+
 function renderSubtitle(j) {
   if (!rtList) return;
+  const offset = Number.isFinite(captureOffset)
+    ? captureOffset
+    : (Number.isFinite(captureVideoOrigin) ? captureVideoOrigin : 0);
+  const incomingStart = j.absoluteTime ? Number(j.start || 0) : offset + Number(j.start || 0);
+  const incomingEnd = j.absoluteTime
+    ? Number(j.end || j.start || 0)
+    : offset + Number(j.end || j.start || 0);
   const id = `seg-${subtitleSessionKey}-${j.segmentId}`;
   let line = rtList.querySelector('[data-seg="' + id + '"]');
+  if (!line && !j.replay) removeOverlappingAsrLines(incomingStart, incomingEnd, id);
   const existed = Boolean(line); // #region debug-point render-replace（配合下方埋点）
   if (!line) {
     // #region debug-point render-miss-note
@@ -755,7 +929,10 @@ function renderSubtitle(j) {
     text.className = "rt-text";
     line.appendChild(time);
     line.appendChild(text);
-    line.addEventListener("click", () => {
+    line.addEventListener("click", (event) => {
+      // 单词点击（包括连续多选结束后合成的 click）只用于查询/解释，不能触发行跳转。
+      if (event.target?.closest?.(".rt-word")) return;
+      if (Date.now() < suppressSubtitleLineClickUntil) return;
       autoScrollEnabled = true;
       panel.querySelector(".rt-autoscroll").textContent = "自动滚动: 开";
       panel.querySelector(".rt-autoscroll").classList.remove("disabled");
@@ -814,7 +991,7 @@ function renderSubtitle(j) {
           start: startSec,
           end: Number(line.dataset.end),
         };
-        wordTag.title = "单击查询；按住左键拖动可选择多个词";
+        wordTag.title = "单击查询并选中；按住左键拖动可选择多个词";
         wordTag.addEventListener("click", (e) => {
           e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
           if (Date.now() < suppressWordClickUntil) return;
@@ -1936,7 +2113,33 @@ function stopCapture() {
 }
 
 // ---------- 消息 ----------
+function readPageAuthState() {
+  try {
+    const raw = localStorage.getItem("micro-english-auth");
+    const parsed = raw ? JSON.parse(raw) : null;
+    const source = parsed?.state && typeof parsed.state === "object" ? parsed.state : parsed;
+    const token = String(source?.token || source?.accessToken || "").trim();
+    const refreshToken = String(source?.refreshToken || "").trim();
+    if (!token && !refreshToken) return { ok: true, auth: null };
+    return {
+      ok: true,
+      auth: {
+        token,
+        refreshToken,
+        user: source?.user && typeof source.user === "object" ? source.user : null,
+        deviceId: String(localStorage.getItem("ll_device_id") || source?.deviceId || "").trim(),
+      },
+    };
+  } catch (error) {
+    return { ok: false, error: error.message || String(error) };
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg.type === "AUTH_READ_PAGE_STATE") {
+    sendResponse(readPageAuthState());
+    return true;
+  }
   // popup 方案控制入口（三方案切换已迁移到扩展弹窗界面）
   if (msg.type === "ACTIVATE_MODE") {
     void activateMode(msg.mode);
