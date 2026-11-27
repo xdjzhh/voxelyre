@@ -1,5 +1,80 @@
 /* Apple Notes-inspired floating subtitle card. Behaviour and selectors used by
    content.js are intentionally preserved; this file only changes presentation. */
+#realtime-floating-ball {
+  all: initial;
+  position: fixed;
+  z-index: 2147483647;
+  top: 335px;
+  width: 36px;
+  height: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  direction: ltr;
+  color: #666;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  user-select: none;
+  pointer-events: all;
+  transition: top .18s ease;
+}
+#realtime-floating-ball *, #realtime-floating-ball *::before, #realtime-floating-ball *::after { box-sizing: border-box; font-family: inherit; }
+#realtime-floating-ball .rt-float-main {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  color: #fff;
+  border: 0;
+  border-radius: 18px 0 0 18px;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  transform: translateX(22px);
+  transition: transform .22s ease;
+}
+#realtime-floating-ball.left { align-items: flex-start; left: 0; right: auto; }
+#realtime-floating-ball.right { align-items: flex-end; left: auto; right: 0; }
+#realtime-floating-ball.left .rt-float-main { border-radius: 0 18px 18px 0; transform: translateX(-22px); }
+#realtime-floating-ball:hover .rt-float-main,
+#realtime-floating-ball.active .rt-float-main,
+#realtime-floating-ball.menu-open .rt-float-main,
+#realtime-floating-ball:focus-within .rt-float-main { transform: translateX(0); }
+#realtime-floating-ball .rt-float-main:hover,
+#realtime-floating-ball .rt-float-main:focus-visible { outline: 0; box-shadow: none; }
+#realtime-floating-ball .rt-float-main:active { transform: translateX(0) scale(.96); }
+#realtime-floating-ball .rt-float-hit-area { position: absolute; top: 0; right: -8px; bottom: -6px; left: -8px; background: transparent; }
+#realtime-floating-ball.left .rt-float-hit-area { right: -8px; left: -8px; }
+#realtime-floating-ball .rt-float-logo { position: relative; z-index: 1; width: 30px; height: 30px; object-fit: cover; border: 0; border-radius: 50%; background: transparent; box-shadow: none; transition: filter .18s ease, opacity .18s ease; }
+#realtime-floating-ball.is-paused .rt-float-logo { filter: grayscale(1) saturate(0); opacity: .62; }
+#realtime-floating-ball.is-paused .rt-float-main { background: transparent; }
+#realtime-floating-ball.is-busy .rt-float-main { cursor: wait; }
+#realtime-floating-ball.dragging .rt-float-main { cursor: move; transform: translateX(0); }
+#realtime-floating-ball .rt-float-menu { display: flex; flex-direction: column; align-items: center; gap: 10px; margin-top: 10px; opacity: 0; pointer-events: none; transform: translateY(-5px); transition: opacity .2s ease, transform .2s ease; }
+#realtime-floating-ball:hover .rt-float-menu,
+#realtime-floating-ball.menu-open .rt-float-menu,
+#realtime-floating-ball:focus-within .rt-float-menu { opacity: 1; pointer-events: auto; transform: translateY(0); }
+#realtime-floating-ball .rt-float-action { display: grid; place-items: center; width: 36px; height: 36px; padding: 0; color: #666; border: 0; border-radius: 50%; background: rgba(255,255,255,.96); box-shadow: 0 2px 10px rgba(0,0,0,.1); cursor: pointer; font-size: 0; transition: transform .15s ease, background .15s ease, color .15s ease; }
+#realtime-floating-ball .rt-float-action:hover, #realtime-floating-ball .rt-float-action:focus-visible { color: #326bc9; outline: 0; background: #edf5ff; transform: scale(1.08); }
+#realtime-floating-ball .rt-float-action-icon { display: grid; place-items: center; width: 36px; height: 36px; }
+#realtime-floating-ball .rt-float-action-icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.6; }
+#realtime-floating-ball .rt-float-action-icon svg path:first-child { fill: none; }
+#realtime-floating-ball.left .rt-float-menu { align-items: flex-start; }
+#realtime-floating-ball.right .rt-float-menu { align-items: flex-end; }
+#realtime-floating-ball.is-paused .rt-float-menu { opacity: 0; }
+#realtime-floating-ball.is-paused:hover .rt-float-menu, #realtime-floating-ball.is-paused.menu-open .rt-float-menu { opacity: 1; }
+@media (max-width: 450px) {
+  #realtime-floating-ball { width: 34px; }
+  #realtime-floating-ball .rt-float-main, #realtime-floating-ball .rt-float-action { width: 34px; height: 34px; }
+  #realtime-floating-ball .rt-float-logo { width: 29px; height: 29px; }
+}
+#realtime-inline-popup { all: initial; position: fixed; z-index: 2147483647; inset: 0; pointer-events: none; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+#realtime-inline-popup .rt-inline-popup-card { position: fixed; overflow: visible; border-radius: 20px; pointer-events: none; animation: rt-inline-popup-in .18s ease-out; }
+#realtime-inline-popup iframe { display: block; width: 316px; max-width: calc(100vw - 16px); height: min(520px, calc(100vh - 16px)); border: 0; border-radius: 20px; background: transparent; box-shadow: 0 12px 34px rgba(14,35,63,.24), 0 2px 8px rgba(14,35,63,.12); pointer-events: auto; }
+@keyframes rt-inline-popup-in { from { opacity: 0; transform: translateY(8px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
+
 #realtime-overlay-root {
   --rt-opacity: .68;
   all: initial;

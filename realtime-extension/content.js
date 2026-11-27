@@ -1,10 +1,11 @@
 // 方案A：页面内旁路录音（非 tabCapture）+ 悬浮透明字幕窗
 // 录音：找到主 <video> -> captureStream() -> AudioWorklet(实际采样率) -> PCM16
 //      -> base64 过 port -> 后台 WS 直连 ASR（Moonshine）
-// 显示：参考 lingo-overlay-extension，在页面右下角注入半透明悬浮窗，
+// 显示：Voxelyre 在页面右下角注入半透明悬浮窗，
 //      partial 行内替换更新（不重复堆叠），final 定稿高亮
 
 let actx = null, srcNode = null, workletNode = null, silentGain = null, port = null;
+const ASR_SAMPLE_RATE = 16000;
 let recording = false;
 let startingCapture = false;
 let autoStartEnabled = true;
@@ -53,29 +54,43 @@ let webWindowEnd = 0;             // 当前网页字幕渲染窗口的排他下�
 let webFoundUrl = null;           // 最近劫持到的字幕 URL（未开启时也记录，便于开关即用）
 let webLoadedUrl = null;          // 已成功解析并加载的字幕 URL，避免重复抓取
 let webLastHref = location.href;  // SPA 路由变化检测
+let webButtonState = null;        // 当前站点字幕按钮/字幕轨道状态
+let youtubeEnableTimer = null;
+let youtubeEnableAttempts = 0;
 // 三方案互斥：null（未启动）| "local"（内置模型）| "ws"（远程ASR）| "web"（网站字幕劫持）
 // 切换方案时中断当前方案并清空全部字幕，不保留历史记录。
 let currentMode = null;
 
 // ---------- 悬浮窗 ----------
 const ROOT_ID = "realtime-overlay-root";
+const FLOAT_ID = "realtime-floating-ball";
 let panel = null, rtList = null, rtStatus = null;
+let floatingBall = null;
+let overlaySuppressed = false;
+let extensionEnabled = true;
+let inlinePopup = null;
+let inlinePopupResizeHandler = null;
+let inlinePopupOutsideHandler = null;
+let floatingBallPositionLoaded = false;
+let floatingBallPosition = { side: "right", top: 335 };
 let talkButton = null, talkPanel = null;
-let talkWs = null;
+let talkPort = null;
 let talkStream = null;
 let talkAudioContext = null;
 let talkWorkletNode = null;
 let talkPlaybackTime = 0;
-let talkSessionId = null;
+const talkPlaybackSources = new Set();
+let realtimeTalkSessionId = null;
 let talkReady = false;
 let talkClosing = false;
 let talkExpectedClose = false;
 let talkSessionStartSent = false;
+let talkCloseWaiter = null;
+let talkForceNewOnStart = false;
 let talkAudioChunks = 0;
 let talkAudioBytes = 0;
 let talkBlockedAudioChunks = 0;
 let talkAudioLastLogAt = 0;
-const TALK_WS_URL = "ws://127.0.0.1:8780/ws";
 let suppressWordClickUntil = 0;
 let suppressSubtitleLineClickUntil = 0;
 let wordExplainPanel = null;
@@ -87,9 +102,9 @@ let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕
 let transcriptState = null;
 
 function openTranscriptSession(reason = "open") {
-  const sessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const transcriptSessionId = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
   const state = {
-    sessionId,
+    transcriptSessionId,
     discarded: false,
     historyRecords: [],
     historyKeys: new Set(),
@@ -103,7 +118,7 @@ function openTranscriptSession(reason = "open") {
     replayActive: false,
   };
   transcriptState = state;
-  dbg("subtitle-memory-session", { sessionId, reason });
+  dbg("subtitle-memory-session", { transcriptSessionId, reason });
   return state;
 }
 
@@ -160,7 +175,16 @@ function formatTime(sec) {
 
 function setStatus(msg) {
   if (rtStatus) rtStatus.textContent = msg;
-  chrome.runtime.sendMessage({ type: "A_LOG", msg: msg });
+  void sendRuntimeMessage({ type: "A_LOG", msg: msg });
+}
+
+function sendRuntimeMessage(message) {
+  try {
+    return Promise.resolve(chrome.runtime.sendMessage(message)).catch(() => null);
+  } catch (_error) {
+    // 扩展被重新加载后，旧 content script 的上下文可能已经失效。
+    return Promise.resolve(null);
+  }
 }
 
 function makeDraggable(header) {
@@ -238,17 +262,17 @@ function setTalkState(text, kind = "connecting") {
     if (kind === "stopped") dot.classList.add("is-stopped");
   }
   const stop = talkPanel.querySelector(".rt-talk-stop");
-  if (stop) stop.disabled = !(talkWs && talkWs.readyState !== WebSocket.CLOSED);
+  if (stop) stop.disabled = !talkPort;
 }
 
 function talkLog(message, detail = undefined) {
   const line = detail === undefined
-    ? `[Lingo][talk] ${message}`
-    : `[Lingo][talk] ${message} ${JSON.stringify(detail)}`;
+    ? `[Voxelyre][talk] ${message}`
+    : `[Voxelyre][talk] ${message} ${JSON.stringify(detail)}`;
   console.info(line, detail);
   try { chrome.runtime.sendMessage({ type: "A_LOG", msg: line }); } catch (_error) {}
-  if (talkSessionStartSent && talkWs?.readyState === WebSocket.OPEN && !talkClosing) {
-    try { talkWs.send(JSON.stringify({ type: "client.log", message: line })); } catch (_error) {}
+  if (talkSessionStartSent && talkPort && !talkClosing) {
+    try { talkPort.postMessage({ type: "client.log", message: line }); } catch (_error) {}
   }
 }
 
@@ -272,6 +296,18 @@ function decodeTalkPcm16(base64) {
   return new Int16Array(bytes.buffer);
 }
 
+// 麦克风初始化失败的友好提示：区分"找不到设备"和"没有权限"。
+function talkMicErrorMessage(error) {
+  const name = error?.name || "";
+  if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") {
+    return "找不到麦克风：请连接麦克风设备，或检查 Windows 设置 → 隐私和安全性 → 麦克风 是否允许桌面应用访问。";
+  }
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
+    return "没有麦克风权限：点击地址栏左侧锁形图标，将麦克风设为「允许」后重试。";
+  }
+  return `麦克风初始化失败：${error?.message || error}`;
+}
+
 function playTalkPcm16(base64, sampleRate = 24000) {
   if (!base64 || !talkAudioContext || talkAudioContext.state === "closed") return;
   const pcm = decodeTalkPcm16(base64);
@@ -282,12 +318,25 @@ function playTalkPcm16(base64, sampleRate = 24000) {
   const source = talkAudioContext.createBufferSource();
   source.buffer = buffer;
   source.connect(talkAudioContext.destination);
+  talkPlaybackSources.add(source);
+  source.onended = () => talkPlaybackSources.delete(source);
   talkPlaybackTime = Math.max(talkPlaybackTime, talkAudioContext.currentTime + 0.02);
   source.start(talkPlaybackTime);
   talkPlaybackTime += buffer.duration;
 }
 
+function stopTalkPlayback() {
+  for (const source of talkPlaybackSources) {
+    try { source.stop(); } catch (_error) {}
+    try { source.disconnect(); } catch (_error) {}
+  }
+  talkPlaybackSources.clear();
+  if (talkAudioContext) talkPlaybackTime = talkAudioContext.currentTime;
+  else talkPlaybackTime = 0;
+}
+
 function cleanupTalkMedia() {
+  stopTalkPlayback();
   try { talkWorkletNode?.disconnect(); } catch (_error) {}
   talkWorkletNode = null;
   if (talkStream) {
@@ -313,18 +362,28 @@ async function stopTalkSession(reason = "client_stop", statusText = "已停止")
     blockedAudioChunks: talkBlockedAudioChunks,
   });
   talkExpectedClose = true;
-  const ws = talkWs;
+  const port = talkPort;
+  const waitForClose = port
+    ? new Promise((resolve) => {
+        talkCloseWaiter = { port, resolve };
+        setTimeout(() => {
+          if (talkCloseWaiter?.port === port) {
+            talkCloseWaiter = null;
+            resolve();
+          }
+        }, 2000);
+      })
+    : Promise.resolve();
   try {
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      try { ws.send(JSON.stringify({ type: "session.stop", reason })); } catch (_error) {}
-      ws.close(1000, reason.slice(0, 120));
-    } else if (ws && ws.readyState === WebSocket.CONNECTING) {
-      ws.close(1000, reason.slice(0, 120));
+    if (port) {
+      try { port.postMessage({ type: "session.stop", reason }); } catch (_error) {}
+      try { port.disconnect(); } catch (_error) {}
     }
+    await waitForClose;
   } finally {
     cleanupTalkMedia();
-    talkWs = null;
-    talkSessionId = null;
+    talkPort = null;
+    realtimeTalkSessionId = null;
     talkClosing = false;
     setTalkState(statusText, statusText === "连接失败" ? "error" : "stopped");
   }
@@ -334,9 +393,17 @@ function handleTalkEvent(event) {
   if (!event || typeof event !== "object") return;
   const type = event.type || "";
   if (type !== "response.audio.delta") talkLog(`event ${type}`);
+  // smart_turn_v2 automatically cancels Qwen's active response when valid
+  // user speech starts. Stop audio already queued in the browser as well;
+  // otherwise WebAudio could continue playing cancelled chunks.
+  if (type === "input_audio_buffer.speech_started"
+      || (type === "response.done"
+        && (event.response?.status === "cancelled" || event.status === "cancelled"))) {
+    stopTalkPlayback();
+  }
   if (type === "session.accepted") {
-    talkSessionId = event.sessionId || null;
-    talkLog("session accepted", { sessionId: talkSessionId });
+    realtimeTalkSessionId = event.realtimeSessionId || event.sessionId || null;
+    talkLog("session accepted", { realtimeSessionId: realtimeTalkSessionId });
     setTalkState("服务已连接，等待模型", "connecting");
     return;
   }
@@ -392,69 +459,90 @@ function handleTalkEvent(event) {
 }
 
 async function startTalkSession() {
-  if (talkWs && (talkWs.readyState === WebSocket.OPEN || talkWs.readyState === WebSocket.CONNECTING)) return;
+  if (talkPort) return;
   const dialog = createTalkPanel();
   talkAudioChunks = 0;
   talkAudioBytes = 0;
   talkBlockedAudioChunks = 0;
   talkAudioLastLogAt = 0;
   talkSessionStartSent = false;
-  talkLog("starting session", { url: TALK_WS_URL });
+  talkLog("starting session");
   setTalkState("正在连接", "connecting");
   setTalkMessage("assistant", "正在连接本地实时对话服务……");
   setTalkMessage("user", "麦克风开启后，你说的话会显示在这里。");
   talkExpectedClose = false;
   try {
-    // 先建立浏览器到本地服务的 WS；麦克风初始化较慢时，连接失败也能立即反馈到面板。
-    talkLog("connecting", { url: TALK_WS_URL });
-    const ws = new WebSocket(TALK_WS_URL);
-    talkWs = ws;
-    ws.binaryType = "arraybuffer";
-    ws.onopen = () => {
-      talkLog("browser websocket open");
-      setTalkState("已连接，正在初始化模型", "connecting");
-      ws.send(JSON.stringify({
-        type: "session.start",
-        sampleRate: 16000,
-        instructions: "你是当前视频场景下的口语练习助手，请围绕当前视频内容和用户进行自然对话。",
-        vadType: "semantic_vad",
-        silenceDurationMs: 600,
-        modalities: ["text", "audio"],
-        inputAudioTranscription: true,
-      }));
-      talkSessionStartSent = true;
-    };
-    ws.onmessage = ({ data }) => {
-      if (typeof data !== "string") return;
-      try { handleTalkEvent(JSON.parse(data)); } catch (_error) {}
-    };
-    ws.onerror = () => {
-      if (talkExpectedClose || talkWs !== ws) return;
-      talkLog("browser websocket error");
-      setTalkState("连接失败", "error");
-      setTalkMessage("assistant", "无法连接本地实时对话服务，请确认 realtime-talk 已在 127.0.0.1:8780 启动。", false);
-      void stopTalkSession("connect_error", "连接失败");
-    };
-    ws.onclose = (event) => {
-      if (talkWs !== ws) return;
-      const expected = talkExpectedClose;
-      talkWs = null;
-      talkSessionId = null;
+    const port = chrome.runtime.connect({ name: "realtime-talk" });
+    talkPort = port;
+    port.onMessage.addListener((message) => {
+      if (message?.type === "realtime-talk.event") {
+        handleTalkEvent(message.event);
+        return;
+      }
+      if (message?.type === "realtime-talk.transport") {
+        setTalkState("已连接，正在初始化模型", "connecting");
+        return;
+      }
+      if (message?.type === "realtime-talk.busy") {
+        setTalkState("实时对话已被其他标签页占用", "error");
+        setTalkMessage("assistant", "当前已有其他标签页正在进行实时对话。", false);
+        // statusText 必须保留占用提示：stopTalkSession 的 finally 会用它覆盖状态行，
+        // 传"连接失败"会把上面的占用信息冲掉。
+        void stopTalkSession("busy", "实时对话已被其他标签页占用");
+        return;
+      }
+      if (message?.type === "realtime-talk.replaced") {
+        void stopTalkSession("replaced", "已被新的实时对话接管");
+        return;
+      }
+      if (message?.type === "realtime-talk.closed") {
+        if (talkExpectedClose) return;
+        setTalkState("连接失败", "error");
+        setTalkMessage("assistant", "实时对话连接已断开。", false);
+        void stopTalkSession("transport_closed", "连接失败");
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      if (talkCloseWaiter?.port === port) {
+        const resolve = talkCloseWaiter.resolve;
+        talkCloseWaiter = null;
+        resolve();
+      }
+      if (talkPort !== port) return;
+      if (!talkExpectedClose) {
+        setTalkState("连接失败", "error");
+        setTalkMessage("assistant", "实时对话连接已断开。", false);
+      }
+      talkPort = null;
       talkReady = false;
+      realtimeTalkSessionId = null;
       talkSessionStartSent = false;
       cleanupTalkMedia();
-      talkExpectedClose = false;
-      if (!expected) {
-        setTalkState("连接失败", "error");
-        setTalkMessage("assistant", `实时对话连接已断开（${event.code}）`, false);
-      }
       const stop = dialog.querySelector(".rt-talk-stop");
       if (stop) stop.disabled = true;
-    };
-    if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前页面不支持麦克风访问");
-    talkStream = await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
+    port.postMessage({
+        type: "session.start",
+        forceNew: talkForceNewOnStart,
+        sampleRate: 16000,
+        instructions: "你是当前视频场景下的口语练习助手，请围绕当前视频内容和用户进行自然对话。",
+        modalities: ["text", "audio"],
+        inputAudioTranscription: true,
+      });
+    talkForceNewOnStart = false;
+    talkSessionStartSent = true;
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error("当前页面不支持麦克风访问");
+    try {
+      talkStream = await navigator.mediaDevices.getUserMedia({
+        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+    } catch (error) {
+      const friendly = talkMicErrorMessage(error);
+      talkLog("mic failed", { name: error?.name, message: error?.message || String(error) });
+      await stopTalkSession(`mic_error ${error?.name || "Error"}`.slice(0, 110), friendly);
+      setTalkMessage("assistant", friendly, false);
+      return;
+    }
     talkLog("getUserMedia success", {
       tracks: talkStream.getAudioTracks().map((track) => ({
         enabled: track.enabled,
@@ -462,16 +550,18 @@ async function startTalkSession() {
         settings: track.getSettings?.() || {},
       })),
     });
-    if (!talkWs || talkExpectedClose || dialog.hidden) {
-      cleanupTalkMedia();
+    if (!talkPort || talkExpectedClose || dialog.hidden) {
+      // 面板已关闭：必须走完整停止链路（session.stop -> 关 WS -> 服务端关 Qwen WS），
+      // 只 cleanupTalkMedia 会留下后台空转的 port/WS/Qwen 连接。
+      await stopTalkSession("dialog_hidden", "面板已关闭");
       return;
     }
     talkAudioContext = new AudioContext();
     await talkAudioContext.resume();
     talkLog("audio context ready", { sampleRate: talkAudioContext.sampleRate, state: talkAudioContext.state });
     await talkAudioContext.audioWorklet.addModule(chrome.runtime.getURL("talk-pcm-worklet.js"));
-    if (!talkWs || talkExpectedClose || dialog.hidden) {
-      cleanupTalkMedia();
+    if (!talkPort || talkExpectedClose || dialog.hidden) {
+      await stopTalkSession("dialog_hidden", "面板已关闭");
       return;
     }
     const source = talkAudioContext.createMediaStreamSource(talkStream);
@@ -484,19 +574,19 @@ async function startTalkSession() {
       if (!bytes) return;
       talkAudioChunks += 1;
       talkAudioBytes += bytes;
-      const canSend = talkReady && talkWs?.readyState === WebSocket.OPEN;
+      const canSend = talkReady && talkPort;
       if (!canSend) {
         talkBlockedAudioChunks += 1;
         if (talkBlockedAudioChunks === 1) {
           talkLog("PCM generated but blocked by audio gate", {
             ready: talkReady,
-            wsState: talkWs?.readyState ?? "none",
+            transport: talkPort ? "connected" : "none",
             bytes,
           });
         }
         return;
       }
-      talkWs.send(data);
+      try { talkPort?.postMessage({ type: "pcm", data }); } catch (_error) {}
       const now = Date.now();
       if (talkAudioChunks === 1 || now - talkAudioLastLogAt >= 1000) {
         talkAudioLastLogAt = now;
@@ -509,7 +599,11 @@ async function startTalkSession() {
     };
   } catch (error) {
     const message = `连接失败：${error?.message || error}`;
-    await stopTalkSession("connect_error", "连接失败");
+    talkLog("start failed", { name: error?.name, message: error?.message || String(error) });
+    // 把具体异常带进 stop reason：服务端 CLOSED 日志会原样记录 reason，
+    // 否则只剩 connect_error，无法区分 无麦克风(NotFound)/权限拒绝(NotAllowed)/页面不支持 等原因。
+    const stopReason = `connect_error ${error?.name || "Error"} ${error?.message || ""}`.trim().slice(0, 110);
+    await stopTalkSession(stopReason, "连接失败");
     setTalkMessage("assistant", message, false);
   }
 }
@@ -557,6 +651,9 @@ function createTalkPanel() {
   talkPanel.querySelector(".rt-talk-stop").addEventListener("click", () => {
     void stopTalkSession("manual_stop");
   });
+  const stopButton = talkPanel.querySelector(".rt-talk-stop");
+  stopButton?.setAttribute("aria-label", "停止实时对话");
+  if (stopButton) stopButton.title = "立即结束当前实时对话连接";
   makeTalkPanelDraggable(talkPanel.querySelector(".rt-talk-panel-header"));
   return talkPanel;
 }
@@ -578,10 +675,14 @@ async function restartTalkSession() {
   if (!talkPanel || talkPanel.hidden) return;
   await stopTalkSession("manual_refresh", "准备重新连接");
   if (!talkPanel || talkPanel.hidden) return;
+  talkForceNewOnStart = true;
   await startTalkSession();
 }
 
 window.addEventListener("resize", () => positionTalkPanel());
+window.addEventListener("pagehide", () => {
+  if (talkPort || talkStream || talkAudioContext) void stopTalkSession("pagehide");
+}, { once: false });
 
 function getWordInfo(wordTag) {
   return wordTag?.__subtitleWord || null;
@@ -744,8 +845,299 @@ function setupWordSelection(root) {
   });
 }
 
+let floatingBallBusy = false;
+
+function updateFloatingBallState() {
+  if (!floatingBall) return;
+  const active = !overlaySuppressed;
+  floatingBall.classList.toggle("is-paused", !active);
+  const button = floatingBall.querySelector(".rt-float-main");
+  if (!button) return;
+  button.setAttribute("aria-pressed", String(active));
+  button.title = active ? "关闭字幕窗并停止识别" : "恢复字幕窗并重新连接识别";
+  const popupAction = floatingBall.querySelector('[data-float-action="popup"]');
+  if (popupAction) {
+    const popupLabel = popupAction.querySelector("span:last-child");
+    popupAction.title = inlinePopup ? "关闭扩展弹窗" : "打开扩展弹窗";
+    if (popupLabel) popupLabel.textContent = inlinePopup ? "关闭弹窗" : "打开弹窗";
+  }
+}
+
+function closeInlinePopup() {
+  if (!inlinePopup) return;
+  if (inlinePopupResizeHandler) {
+    window.removeEventListener("resize", inlinePopupResizeHandler);
+    inlinePopupResizeHandler = null;
+  }
+  if (inlinePopupOutsideHandler) {
+    document.removeEventListener("pointerdown", inlinePopupOutsideHandler, true);
+    inlinePopupOutsideHandler = null;
+  }
+  inlinePopup.remove();
+  inlinePopup = null;
+  updateFloatingBallState();
+}
+
+function positionInlinePopup(root = inlinePopup) {
+  if (!root) return;
+  const card = root.querySelector(".rt-inline-popup-card");
+  if (!card) return;
+  const ballRect = floatingBall?.getBoundingClientRect();
+  const panelWidth = Math.min(316, Math.max(260, window.innerWidth - 24));
+  const panelHeight = Math.min(520, Math.max(260, window.innerHeight - 16));
+  const gap = 12;
+  let left = window.innerWidth - panelWidth - 16;
+  let top = 16;
+  if (ballRect) {
+    const onLeft = floatingBall.classList.contains("left");
+    left = onLeft ? ballRect.right + gap : ballRect.left - panelWidth - gap;
+    top = ballRect.top;
+  }
+  left = Math.max(8, Math.min(left, window.innerWidth - panelWidth - 8));
+  top = Math.max(8, Math.min(top, window.innerHeight - panelHeight - 8));
+  card.style.width = `${panelWidth}px`;
+  card.style.maxHeight = `${panelHeight}px`;
+  card.style.left = `${left}px`;
+  card.style.top = `${top}px`;
+}
+
+function openInlinePopup() {
+  if (inlinePopup) {
+    positionInlinePopup();
+    inlinePopup.querySelector("iframe")?.focus();
+    return;
+  }
+  const root = document.createElement("div");
+  root.id = "realtime-inline-popup";
+  root.innerHTML = `
+    <section class="rt-inline-popup-card" role="dialog" aria-label="实时字幕设置">
+      <iframe title="实时字幕弹窗" src="${chrome.runtime.getURL("popup.html")}"></iframe>
+    </section>
+  `;
+  document.documentElement.appendChild(root);
+  inlinePopup = root;
+  positionInlinePopup(root);
+  inlinePopupResizeHandler = () => positionInlinePopup(root);
+  window.addEventListener("resize", inlinePopupResizeHandler);
+  inlinePopupOutsideHandler = (event) => {
+    if (!inlinePopup || inlinePopup.contains(event.target) || floatingBall?.contains(event.target)) return;
+    closeInlinePopup();
+  };
+  document.addEventListener("pointerdown", inlinePopupOutsideHandler, true);
+  root.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeInlinePopup();
+  });
+  setTimeout(() => root.querySelector("iframe")?.focus(), 0);
+  updateFloatingBallState();
+}
+
+function applyFloatingBallPosition() {
+  if (!floatingBall) return;
+  const top = Math.max(10, Math.min(Number(floatingBallPosition.top) || 335, window.innerHeight - 120));
+  floatingBall.style.top = `${top}px`;
+  floatingBall.classList.toggle("left", floatingBallPosition.side === "left");
+  floatingBall.classList.toggle("right", floatingBallPosition.side !== "left");
+  floatingBall.style.left = floatingBallPosition.side === "left" ? "0px" : "auto";
+  floatingBall.style.right = floatingBallPosition.side === "left" ? "auto" : "0px";
+}
+
+function saveFloatingBallPosition() {
+  chrome.storage.local.set({ rtFloatBallPosition: floatingBallPosition }).catch(() => {});
+}
+
+function setupFloatingBallDrag(root) {
+  const handle = root.querySelector(".rt-float-main");
+  let pointerId = null;
+  let startX = 0;
+  let startY = 0;
+  let startTop = 0;
+  let moved = false;
+  let longPress = false;
+  let longPressTimer = null;
+  const clearLongPress = () => {
+    if (longPressTimer) clearTimeout(longPressTimer);
+    longPressTimer = null;
+  };
+  const finish = (event) => {
+    if (pointerId !== event.pointerId) return;
+    clearLongPress();
+    try { handle.releasePointerCapture(pointerId); } catch (_error) {}
+    pointerId = null;
+    root.classList.remove("dragging");
+    if (moved) {
+      const rect = root.getBoundingClientRect();
+      floatingBallPosition.side = rect.left + rect.width / 2 < window.innerWidth / 2 ? "left" : "right";
+      floatingBallPosition.top = Math.max(10, Math.min(event.clientY - 18, window.innerHeight - 120));
+      applyFloatingBallPosition();
+      saveFloatingBallPosition();
+      moved = false;
+      return;
+    }
+    if (longPress) {
+      root.classList.add("menu-open");
+      longPress = false;
+      return;
+    }
+    void toggleFloatingBall();
+  };
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || pointerId !== null) return;
+    event.preventDefault();
+    pointerId = event.pointerId;
+    startX = event.clientX;
+    startY = event.clientY;
+    startTop = Number.parseFloat(root.style.top) || 335;
+    moved = false;
+    longPress = false;
+    handle.setPointerCapture(pointerId);
+    if (event.pointerType === "touch") {
+      longPressTimer = setTimeout(() => {
+        longPress = true;
+        root.classList.add("menu-open");
+      }, 500);
+    }
+  });
+  handle.addEventListener("pointermove", (event) => {
+    if (pointerId !== event.pointerId) return;
+    const dx = event.clientX - startX;
+    const dy = event.clientY - startY;
+    if (Math.abs(dx) <= 6 && Math.abs(dy) <= 6) return;
+    moved = true;
+    clearLongPress();
+    root.classList.add("dragging", "active");
+    floatingBallPosition.top = Math.max(10, Math.min(startTop + dy, window.innerHeight - 120));
+    root.style.top = `${floatingBallPosition.top}px`;
+    root.style.left = `${Math.max(0, Math.min(event.clientX - 18, window.innerWidth - 36))}px`;
+    root.style.right = "auto";
+  });
+  handle.addEventListener("pointerup", finish);
+  handle.addEventListener("pointercancel", finish);
+}
+
+function ensureFloatingBall() {
+  const existing = document.getElementById(FLOAT_ID);
+  if (existing) {
+    floatingBall = existing;
+    updateFloatingBallState();
+    applyFloatingBallPosition();
+    return existing;
+  }
+  const root = document.createElement("div");
+  root.id = FLOAT_ID;
+  root.innerHTML = `
+    <button class="rt-float-main" type="button" aria-label="实时字幕识别开关" aria-pressed="true">
+      <span class="rt-float-hit-area" aria-hidden="true"></span>
+      <img class="rt-float-logo" src="${chrome.runtime.getURL("icons/voxelyre-128.png")}" alt="Voxelyre">
+    </button>
+    <div class="rt-float-menu" role="menu" aria-label="实时字幕快捷操作">
+      <button class="rt-float-action" type="button" data-float-action="popup" role="menuitem" title="打开扩展弹窗">
+        <span class="rt-float-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="4"></rect><path d="M8 9h8M8 13h5M8 16h3"></path></svg>
+        </span><span>打开弹窗</span>
+      </button>
+      <button class="rt-float-action" type="button" data-float-action="settings" role="menuitem" title="打开后台设置">
+        <span class="rt-float-action-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"></path><path d="m19 13.4 1.2 1-.1 1.8-1.7 1-1.4-.4-1.1.7-.2 1.5-1.6.8-1.5-1-1.3.4-1 1.2-1.7-.5-.5-1.8-1.3-.8-1.5.3-1.2-1.3.7-1.6-.6-1.4-1.5-.7.1-1.8 1.7-1 1.4.4 1.1-.7.2-1.5 1.6-.8 1.5 1 1.3-.4 1-1.2 1.7.5.5 1.8 1.3.8 1.5-.3Z"></path></svg>
+        </span><span>后台设置</span>
+      </button>
+    </div>
+  `;
+  document.body.appendChild(root);
+  floatingBall = root;
+  setupFloatingBallDrag(root);
+  root.querySelector('[data-float-action="popup"]').addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (inlinePopup) closeInlinePopup();
+    else openInlinePopup();
+  });
+  root.querySelector('[data-float-action="settings"]').addEventListener("click", (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    void sendRuntimeMessage({ type: "OPEN_EXTENSION_OPTIONS" });
+  });
+  if (!floatingBallPositionLoaded) {
+    floatingBallPositionLoaded = true;
+    chrome.storage.local.get({ rtFloatBallPosition: floatingBallPosition }).then(({ rtFloatBallPosition }) => {
+      if (rtFloatBallPosition && (rtFloatBallPosition.side === "left" || rtFloatBallPosition.side === "right")) {
+        floatingBallPosition = { ...floatingBallPosition, ...rtFloatBallPosition };
+        applyFloatingBallPosition();
+      }
+    }).catch(() => {});
+  }
+  applyFloatingBallPosition();
+  updateFloatingBallState();
+  return root;
+}
+
+function removeOverlayPanel(reason = "overlay-close") {
+  closeInlinePopup();
+  closeWordExplainPanel();
+  void stopTalkSession(reason);
+  if (transcriptState) void discardTranscriptSession(transcriptState, reason);
+  transcriptState = null;
+  if (talkPanel) talkPanel.remove();
+  talkPanel = null;
+  talkButton = null;
+  talkPanelDetached = false;
+  if (panel) panel.remove();
+  panel = null;
+  rtList = null;
+  rtStatus = null;
+}
+
+async function setExtensionEnabled(enabled, persist = true) {
+  extensionEnabled = Boolean(enabled);
+  if (persist) await chrome.storage.local.set({ rtExtensionEnabled: extensionEnabled }).catch(() => {});
+  if (!extensionEnabled) {
+    overlaySuppressed = true;
+    stopCurrentMode();
+    removeOverlayPanel("extension-disabled");
+    updateFloatingBallState();
+    return { ok: true, enabled: false };
+  }
+  await resumeRealtimeFromFloatingBall();
+  return { ok: true, enabled: true };
+}
+
+function suspendRealtimeFromFloatingBall(reason = "float-ball-stop") {
+  overlaySuppressed = true;
+  stopCurrentMode();
+  removeOverlayPanel(reason);
+  updateFloatingBallState();
+}
+
+async function resumeRealtimeFromFloatingBall() {
+  extensionEnabled = true;
+  chrome.storage.local.set({ rtExtensionEnabled: true }).catch(() => {});
+  overlaySuppressed = false;
+  injectOverlay();
+  const saved = await chrome.storage.local.get(["rtMode", "asrMode"]).catch(() => ({}));
+  const mode = ["local", "ws", "web"].includes(saved.rtMode)
+    ? saved.rtMode
+    : saved.asrMode === "local" ? "local" : saved.asrMode === "websocket" ? "ws" : null;
+  if (mode) await activateMode(mode);
+  else setStatus("请选择识别方案");
+  updateFloatingBallState();
+}
+
+async function toggleFloatingBall() {
+  if (floatingBallBusy) return;
+  floatingBallBusy = true;
+  floatingBall?.classList.add("is-busy");
+  try {
+    closeInlinePopup();
+    if (overlaySuppressed || !document.getElementById(ROOT_ID)) await resumeRealtimeFromFloatingBall();
+    else suspendRealtimeFromFloatingBall();
+  } finally {
+    floatingBallBusy = false;
+    floatingBall?.classList.remove("is-busy");
+  }
+}
+
 function injectOverlay() {
-  if (document.getElementById(ROOT_ID)) return;
+  ensureFloatingBall();
+  if (overlaySuppressed || document.getElementById(ROOT_ID)) return;
   panel = document.createElement("section");
   panel.id = ROOT_ID;
   panel.innerHTML = `
@@ -832,18 +1224,7 @@ function injectOverlay() {
     minimize.textContent = panel.classList.contains("collapsed") ? "+" : "−";
   });
   panel.querySelector(".rt-close").addEventListener("click", () => {
-    closeWordExplainPanel();
-    void stopTalkSession("overlay_close");
-    chrome.storage.local.remove("rtMode").catch(() => {});
-    void discardTranscriptSession(transcriptState, "overlay-close");
-    transcriptState = null;
-    interruptCurrentMode();
-    clearAllSubtitles();
-    if (talkPanel) talkPanel.remove();
-    talkPanel = null;
-    talkButton = null;
-    talkPanelDetached = false;
-    panel.remove(); panel = null; rtList = null; rtStatus = null;
+    suspendRealtimeFromFloatingBall("overlay-close");
   });
   makeDraggable(panel.querySelector(".rt-header"));
 }
@@ -1220,11 +1601,58 @@ function probeYouTubeTracks() {
   });
 }
 
+function requestSubtitleButtonState() {
+  window.postMessage({ source: "rt-subtitle-content", type: "rt-subtitle-button-state" }, "*");
+}
+
+function requestYouTubeSubtitleEnable() {
+  return new Promise((resolve) => {
+    const requestId = `enable-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+    const onMessage = (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || d.source !== "rt-subtitle-inject" || d.type !== "rt-subtitle-enable-result" || d.requestId !== requestId) return;
+      window.removeEventListener("message", onMessage);
+      clearTimeout(timer);
+      resolve(d.result || null);
+    };
+    const timer = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      resolve(null);
+    }, 1200);
+    window.addEventListener("message", onMessage);
+    window.postMessage({ source: "rt-subtitle-content", type: "rt-subtitle-enable-youtube", requestId }, "*");
+  });
+}
+
+async function autoEnableYouTubeSubtitle() {
+  if (!/(^|\.)youtube\.com$/.test(location.hostname)) return null;
+  const result = await requestYouTubeSubtitleEnable();
+  if (!webSubtitlesEnabled || !result) return result;
+  if (result.clicked) setStatus("YouTube 字幕轨道已找到，已自动打开 CC");
+  else if (result.reason === "no-caption-track") setStatus("YouTube 没有可用字幕轨道，将等待 AI/ASR 或播放器字幕请求");
+  else if (result.reason === "only-chinese-ai") setStatus("YouTube 只有中文 AI 字幕，跳过网站字幕，继续使用英文 ASR");
+  else if (result.reason === "button-unavailable") setStatus("YouTube 字幕按钮暂不可用，等待播放器加载");
+  if (!result.ok && result.reason !== "only-chinese-ai" && youtubeEnableAttempts < 12) {
+    youtubeEnableAttempts += 1;
+    clearTimeout(youtubeEnableTimer);
+    youtubeEnableTimer = setTimeout(() => {
+      youtubeEnableTimer = null;
+      void autoEnableYouTubeSubtitle();
+    }, 500);
+  } else if (result.ok) {
+    youtubeEnableAttempts = 0;
+  }
+  return result;
+}
+
 // 优先人工字幕（非 asr），同优先级下偏好中/英文轨道
 function pickYouTubeTrack(tracks) {
+  const usableTracks = tracks.filter((track) => !(track.kind === "asr" && /^zh(?:-|$)/i.test(track.lang || "")));
+  if (!usableTracks.length) return null;
   const score = (t) =>
     (t.kind === "asr" ? 0 : 2) + (/^zh/i.test(t.lang || "") ? 1.5 : /^en/i.test(t.lang || "") ? 1 : 0);
-  return tracks.slice().sort((a, b) => score(b) - score(a))[0];
+  return usableTracks.slice().sort((a, b) => score(b) - score(a))[0];
 }
 
 async function loadWebSubtitles(url, label = "") {
@@ -1262,6 +1690,8 @@ async function loadWebSubtitles(url, label = "") {
 
 function tryLoadWebSubtitles() {
   if (!webSubtitlesEnabled || webCues) return;
+  requestSubtitleButtonState();
+  void autoEnableYouTubeSubtitle();
   if (webFoundUrl) {
     void loadWebSubtitles(webFoundUrl).catch((error) => {
       setStatus(`网站字幕加载失败：${error?.message || error}`);
@@ -1272,6 +1702,10 @@ function tryLoadWebSubtitles() {
     if (!webSubtitlesEnabled || webCues) return;
     if (tracks.length) {
       const track = pickYouTubeTrack(tracks);
+      if (!track) {
+        setStatus("YouTube 只有中文 AI 字幕，跳过网站字幕，继续使用英文 ASR");
+        return;
+      }
       const url = track.baseUrl + (track.baseUrl.includes("?") ? "&" : "?") + "fmt=json3";
       void loadWebSubtitles(url, track.name || track.lang).catch((error) => {
         setStatus(`网站字幕加载失败：${error?.message || error}`);
@@ -1478,18 +1912,35 @@ function refreshSubtitleWindow() {
     if (recording) stopCapture();
     setStatus(`字幕窗口已刷新，从 ${formatTime(currentTime)} 重新识别…`);
     setTimeout(() => {
-      if (!isAsrMode(currentMode) || !autoStartEnabled) return;
-      startCapture(true);
+      // 手动刷新是显式接管请求：startCapture(false) 会重置 autoStartEnabled 并以
+      // forceNew 抢占其他标签页持有的 ASR 会话，不能被 busy 时置位的 autoStartEnabled=false 拦截。
+      if (!isAsrMode(currentMode)) return;
+      startCapture(false);
     }, 0);
+    return;
+  }
+
+  // busy 被拒后 currentMode 已被清空，直接落到这里会让刷新按钮变成空操作：
+  // 其他标签页的 WS 不受影响、本页也不会重建会话。手动刷新应重新激活上次方案，
+  // 经 activateMode -> startCapture(false) 以 forceNew 强制接管。
+  if (!currentMode) {
+    chrome.storage.local.get("rtMode").then((saved) => {
+      if (saved.rtMode) activateMode(saved.rtMode);
+      else setStatus("字幕窗口已刷新");
+    }).catch(() => setStatus("字幕窗口已刷新"));
     return;
   }
 
   setStatus("字幕窗口已刷新");
 }
 
-// 中断当前方案：停 ASR 采集 / 关网站字幕，清模式标记
+// 中断当前方案：停 ASR 采集 / 关网站字幕，清除当前运行态；
+// 持久化的 rtMode 保留给刷新后的自动恢复和下一次方案切换使用。
 function interruptCurrentMode() {
   autoStartEnabled = false;
+  clearTimeout(youtubeEnableTimer);
+  youtubeEnableTimer = null;
+  youtubeEnableAttempts = 0;
   if (recording) stopCapture(); // 内部会将 currentMode 置 null 并刷新按钮
   if (webSubtitlesEnabled) {
     webSubtitlesEnabled = false;
@@ -1500,9 +1951,14 @@ function interruptCurrentMode() {
 
 // 切换方案：中断旧方案 -> 清空字幕 -> 默认开自动滚动 -> 启动新方案。
 // 注意：重复点击同一方案不重启、不清空（内置模型首次加载需数秒，
-// 误触重开会导致字幕记录被清空）；需重启先用 ■ 停止。
-async function activateMode(mode) {
+// 误触重开会导致字幕记录被清空）。
+// automatic=true 表示页面加载/自动恢复场景：不携带 forceNew，busy 时只提示被占用；
+// 手动入口（方案按钮、悬浮球恢复、字幕刷新按钮）保持 automatic=false，可强制接管。
+async function activateMode(mode, automatic = false) {
   if (mode !== "local" && mode !== "ws" && mode !== "web") return;
+  // rtMode 只表示用户选择的方案，持久化后刷新页面继续使用该方案；
+  // 当前是否正在采集由 currentMode/recording 表示，不再通过删除 rtMode 表示停止。
+  chrome.storage.local.set({ rtMode: mode }).catch(() => {});
   if (mode === currentMode) {
     setStatus(recording ? "该方案已在运行中" : "该方案已激活");
     return;
@@ -1512,8 +1968,6 @@ async function activateMode(mode) {
   rotateTranscriptSession("mode-change");
   clearAllSubtitles();
   setAutoScrollEnabled(true);
-  // 记住本次选择：刷新/重开页面时自动按此方案启动（■ 停止会清除）
-  chrome.storage.local.set({ rtMode: mode }).catch(() => {});
   if (mode === "web") {
     webSubtitlesEnabled = true;
     tryLoadWebSubtitles();
@@ -1522,12 +1976,12 @@ async function activateMode(mode) {
   // ASR 两方案共用采集管线，由 storage.asrMode 决定后台连接内置 Worker 还是远程 WS
   await chrome.storage.local.set({ asrMode: mode === "local" ? "local" : "websocket" });
   autoStartEnabled = true;
-  startCapture(false);
+  startCapture(automatic);
 }
 
-// ■ 停止：中断当前方案并清空字幕（清除自动启动配置）
+// 兼容旧消息入口：仅停止当前运行实例，不清除用户最后选择的 rtMode。
+// 当前弹窗已不提供停止按钮，正常业务流程只通过切换方案完成流切换。
 function stopCurrentMode() {
-  chrome.storage.local.remove("rtMode").catch(() => {});
   void discardTranscriptSession(transcriptState, "stop-mode");
   transcriptState = null;
   interruptCurrentMode();
@@ -1541,6 +1995,7 @@ function resetWebSubtitles() {
   webWindowEnd = 0;
   webFoundUrl = null;
   webLoadedUrl = null;
+  webButtonState = null;
   rtList?.querySelectorAll('[data-seg*="-web-"]').forEach((n) => n.remove());
 }
 
@@ -1562,6 +2017,9 @@ function renderWebWindowAt(anchorIndex, currentTime, clear = true) {
 
 function onSpaNavigate() {
   webLastHref = location.href;
+  clearTimeout(youtubeEnableTimer);
+  youtubeEnableTimer = null;
+  youtubeEnableAttempts = 0;
   rotateTranscriptSession("spa-navigate");
   resetWebSubtitles();
   if (webSubtitlesEnabled) tryLoadWebSubtitles();
@@ -1610,6 +2068,19 @@ window.addEventListener("message", (event) => {
       let host = "";
       try { host = new URL(d.url).hostname; } catch (_e) {}
       setStatus(`检测到网站字幕（${host}），点击"网站"按钮启用`);
+    }
+  } else if (d.type === "rt-subtitle-button-state" && d.state) {
+    webButtonState = d.state;
+    if (!webSubtitlesEnabled) return;
+    if (d.state.site === "bilibili") {
+      if (!d.state.available) {
+        setStatus("Bilibili 字幕按钮暂不可用，等待播放器加载");
+      } else if (!webFoundUrl) {
+        const languages = Array.isArray(d.state.languages) && d.state.languages.length
+          ? `（${d.state.languages.join(", ")}）`
+          : "";
+        setStatus(`Bilibili 字幕按钮可用${languages}，等待播放器请求字幕；若未请求请手动开启 AI 字幕`);
+      }
     }
   }
 });
@@ -1846,7 +2317,13 @@ async function startCapture(automatic = false) {
   }
 
   try {
-    actx = new AudioContext();
+    try {
+      actx = new AudioContext({ sampleRate: ASR_SAMPLE_RATE });
+    } catch (_error) {
+      // Some browsers do not allow a 16 kHz AudioContext. The worklet still
+      // performs explicit downsampling when the hardware context is 48 kHz.
+      actx = new AudioContext();
+    }
     await actx.audioWorklet.addModule(chrome.runtime.getURL("pcm-worklet.js"));
     setStatus("正在连接识别服务…");
     srcNode = actx.createMediaStreamSource(new MediaStream(audioTracks));
@@ -1876,7 +2353,15 @@ async function startCapture(automatic = false) {
     if (currentMode === "local") {
       port.onMessage.addListener(onLocalAsrPortMessage);
     }
-    port.postMessage({ type: "SESSION_START", scheme: "A", sampleRate: actx.sampleRate });
+    port.postMessage({
+      type: "SESSION_START",
+      scheme: "A",
+      sampleRate: ASR_SAMPLE_RATE,
+      // A manual start is an explicit takeover request. Automatic recovery
+      // must not steal another tab's active ASR connection.
+      // 仅手动点击字幕刷新时强制接管。页面自动恢复继续复用原方案。
+      forceNew: currentMode === "ws" && !automatic,
+    });
 
     recording = true;
     videoEl = v;
@@ -1896,7 +2381,7 @@ async function startCapture(automatic = false) {
         // 流重置等待期：不丢弃音频，先本地缓冲（含采集时刻），reset 完成后补发
         restartBuffer.push({
           i16: floatTo16(samples),
-          sampleRate: actx.sampleRate,
+          sampleRate: ASR_SAMPLE_RATE,
           rate: Math.max(0.25, Number(videoEl?.playbackRate) || 1),
           wallMs: Date.now(),
         });
@@ -1923,7 +2408,7 @@ async function startCapture(automatic = false) {
         captureSilentSince = null;
       }
       const playbackRate = Math.max(0.25, Number(videoEl?.playbackRate) || 1);
-      const chunkVideoDuration = samples.length / actx.sampleRate * playbackRate;
+      const chunkVideoDuration = samples.length / ASR_SAMPLE_RATE * playbackRate;
       if (!Number.isFinite(captureOffset)) {
         // 优先使用 AudioWorklet 的音频时钟，避免主线程/ASR 返回延迟造成时间漂移。
         const workletStartTime = Number(payload.startTime);
@@ -1943,7 +2428,7 @@ async function startCapture(automatic = false) {
         type: "pcm",
         b64: i16ToB64(i16),
         n: i16.length,
-        sampleRate: actx.sampleRate,
+        sampleRate: ASR_SAMPLE_RATE,
         videoStart: frameVideoStart,
         videoEnd: recognizedUntil,
         captureWallMs: Date.now(),
@@ -1958,7 +2443,7 @@ async function startCapture(automatic = false) {
     capturePlaybackRate = Math.max(0.25, Number(v.playbackRate) || 1);
     startingCapture = false;
     bindHighlightVideo();
-    setStatus("方案A运行中 PCM@" + actx.sampleRate + "Hz · 等待首帧音频");
+    setStatus("方案A运行中 PCM@" + ASR_SAMPLE_RATE + "Hz（源 " + actx.sampleRate + "Hz）· 等待首帧音频");
   } catch (error) {
     startingCapture = false;
     stopCapture();
@@ -2152,8 +2637,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === "GET_RT_STATE") {
-    sendResponse({ mode: currentMode, recording: recording, autoScrollEnabled: autoScrollEnabled });
+    sendResponse({ mode: currentMode, recording: recording, enabled: extensionEnabled && !overlaySuppressed, autoScrollEnabled: autoScrollEnabled, webButtonState });
     return false;
+  }
+  if (msg.type === "SET_EXTENSION_ENABLED") {
+    void setExtensionEnabled(msg.enabled !== false).then(sendResponse);
+    return true;
   }
   if (msg.type === "SUBTITLE") {
     if (!waitingForSessionRestart) renderSubtitle(msg.line && msg.line.text ? { ...msg.line, text: msg.line.text.toLowerCase() } : msg.line);
@@ -2167,7 +2656,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     }
   } else if (msg.type === "ASR_STATUS") {
-    setStatus(msg.text);                // ASR 连接状态
+    // 状态行只显示用户可感知的会话状态（被占用/被接管/错误/重连/重置/兜底）。
+    // worker IP、WS URL、采样率、延迟与修正队列等诊断细节只进后台日志，不再刷面板状态行。
+    if (["busy", "stopped", "error", "reconnecting", "session-reset", "fallback"].includes(msg.state)) {
+      setStatus(msg.text);
+    }
     if (msg.state === "running" && recording && waitingForSessionRestart) {
       completeRecognitionRestart();
     }
@@ -2220,12 +2713,28 @@ window.addEventListener("pagehide", () => {
   // 页面离开时释放当前会话的纯文本字幕历史。
   void discardTranscriptSession(transcriptState, "pagehide");
 }, { once: false });
-// 初始化自动启动：按上次选择的方案（rtMode）加载；■/× 停止后会清除，不再自动启动
-chrome.storage.local.get("rtMode").then((r) => {
-  if (r.rtMode && !currentMode) activateMode(r.rtMode);
+// 初始化扩展开关和上次选择的方案。
+chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null }).then((saved) => {
+  extensionEnabled = saved.rtExtensionEnabled !== false;
+  if (!extensionEnabled) {
+    overlaySuppressed = true;
+    removeOverlayPanel("extension-disabled");
+    updateFloatingBallState();
+    return;
+  }
+  // 页面加载自动恢复：automatic=true，不 forceNew——busy 时提示被占用，
+  // 空闲时才建 WS；强制接管只留给手动刷新按钮/方案按钮。
+  if (saved.rtMode && !currentMode) activateMode(saved.rtMode, true);
 }).catch(() => {});
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== "local" || !changes.rtExtensionEnabled) return;
+  const enabled = changes.rtExtensionEnabled.newValue !== false;
+  if (enabled === extensionEnabled) return;
+  void setExtensionEnabled(enabled, false);
+});
 setInterval(() => {
-  if (!document.getElementById(ROOT_ID)) injectOverlay();
+  ensureFloatingBall();
+  if (!overlaySuppressed && !document.getElementById(ROOT_ID)) injectOverlay();
   bindHighlightVideo();
   if (recording && pausedRecog && !waitingForSessionRestart) {
     resumeAfterReplayIfNeeded();
@@ -2237,6 +2746,12 @@ setInterval(() => {
     startCapture(true);
   }
   if (location.href !== webLastHref) onSpaNavigate(); // B站/通用 SPA 路由变化
+  // 兜底：实时对话面板不在显示（关闭/隐藏/被移除）时，会话绝不允许在后台运行。
+  // 不管哪条路径漏掉了停止逻辑，都在这里统一终止：
+  // stopTalkSession -> session.stop -> background 关 WS -> 服务端关 Qwen WS。
+  if ((talkPort || talkStream || talkAudioContext) && (!talkPanel || talkPanel.hidden)) {
+    void stopTalkSession("panel_hidden", "实时对话面板已关闭");
+  }
 }, 2000);
 // 方案2：应用层心跳。MV3 service worker 空闲约 30s 会被浏览器回收，
 // 回看/暂停期间上行 PCM 与下行字幕事件都会停止，必须由页面主动发消息保活，

@@ -1,0 +1,20 @@
+services:
+  asr:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: asr-golang:gpu
+    container_name: asr-golang
+    env_file: .env
+    ports:
+      - "8765:8765"
+    volumes:
+      - ../realtime-extension/local-asr/model:/models/asr:ro
+      - ./logs:/app/logs
+    gpus: all
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8765/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

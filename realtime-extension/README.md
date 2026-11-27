@@ -1,4 +1,4 @@
-# 实时字幕扩展（Realtime Subtitle POC）
+# Voxelyre 实时字幕扩展
 
 在 Chrome 扩展管理页加载此目录（`chrome://extensions` → 加载已解压的扩展程序）。
 
@@ -12,7 +12,9 @@
 |---|---|---|
 | **内置模型** | offscreen Worker 内的 Zipformer EN INT8（流式，扩展包内自带模型） | content ↔ offscreen 直连端口（`pcm-local`），数据面不经过 Service Worker，不受 SW 30s 空闲回收影响 |
 | **远程WS** | 本地 Python 服务 `../ASR/server.py`（sherpa-onnx + Moonshine，WebSocket `ws://127.0.0.1:8765/ws`） | content port → background SW → WebSocket；服务端 5s `asr.heartbeat` + 客户端 10s keepalive 双向保活 |
-| **网站字幕** | 无需识别——劫持原网站自己的字幕请求（参照沉浸式翻译的获取思路，只取不译） | `inject.js`（MAIN world）钩 XHR/fetch 捕获字幕 URL（YouTube `timedtext` / B站 `aisubtitle.hdslb.com`）→ content 桥接 → 后台代抓整份文档（`SUBTITLE_DOC` 回推）→ 解析 JSON3/XML/B站JSON/VTT |
+| **网站字幕** | 无需识别——劫持原网站自己的字幕请求（参照沉浸式翻译的获取思路，只取不译） | `inject.js`（MAIN world）钩 XHR/fetch 捕获字幕 URL（YouTube `timedtext` / B站 `aisubtitle.hdslb.com`）→ content 桥接 → 后台代抓整份文档（`SUBTITLE_DOC` 回推）→ 解析 JSON3/XML/B站JSON/VTT。YouTube 会主动读取 `captionTracks` 并在存在字幕轨道时自动打开 CC；Bilibili 只监控字幕按钮可用性，不主动点击。 |
+
+字幕按钮与语言探测：YouTube 会返回当前播放器发现的所有字幕语言和 `asr`（AI 自动生成）标记，再按“人工轨道优先、中文/英文次优先”选择一条加载；当前扩展面向英文 ASR，如果只剩 `zh* + asr` 中文 AI 轨道，则跳过网站字幕并继续使用英文 ASR。Bilibili 当前只能看到播放器按钮状态和实际发出的字幕 URL，不能在未请求字幕前枚举全部语言。
 
 三路径在 popup（扩展图标弹窗）中互斥切换：**内置模型 / 远程WS / 网站字幕**。切换时中断旧方案、清空全部字幕、默认重开自动滚动。刷新页面按上次选择（`storage.rtMode`）自动恢复。
 

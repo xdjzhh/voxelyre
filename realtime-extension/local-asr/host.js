@@ -64,7 +64,7 @@ chrome.runtime.onConnect.addListener((port) => {
     engine: "zipformer",
     language: "en",
     encoding: "pcm_s16le",
-    sampleRate: Number(message.sampleRate) || 48000,
+    sampleRate: Number(message.sampleRate) || 16000,
   });
 
   port.onMessage.addListener((message) => {

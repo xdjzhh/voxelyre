@@ -11,11 +11,7 @@ env/
 .mypy_cache/
 
 # Local ASR runtime data
-ASR/logs/
-ASR/models/
-ASR/*.wav
-ASR/*.mp3
-ASR/*.pcm
+ASR/
 
 # Browser-extension/build artifacts
 node_modules/
@@ -30,9 +26,6 @@ build/
 .vscode/
 **/._*
 
-# Model binaries are downloaded/runtime assets, not source history
-realtime-extension/local-asr/model/*.onnx
-
 # Large archives and media/downloads
 *.rar
 *.zip
@@ -43,8 +36,23 @@ realtime-extension/local-asr/model/*.onnx
 *.log
 
 # External/reference projects kept outside this repository history
+realtime-talk/
 immersive-translate/
-mp4box.js/
+LanguageResources/
 LanguageResourcesFront/
 LanguageResourcesBackend/
 logs/
+
+# ASR_GOLANG native worker build/runtime dependencies
+ASR_GOLANG/.worker-deps/
+ASR_GOLANG/tests/
+ASR_GOLANG/workers/cpp/bin/
+ASR_GOLANG/workers/cpp/bin-fixed/
+
+# realtime-talk Go build output
+realtime_talk_golang/*.exe
+realtime_talk_golang/*.test
+realtime_talk_golang/docker/realtime-talk-golang-linux
+
+# ASR model weights (large binaries)
+realtime-extension/local-asr/model/*.onnx

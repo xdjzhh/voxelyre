@@ -89,6 +89,109 @@
     }));
   }
 
+  function getSite() {
+    if (/(^|\.)youtube\.com$/.test(location.hostname)) return "youtube";
+    if (/(^|\.)bilibili\.com$/.test(location.hostname)) return "bilibili";
+    return "unknown";
+  }
+
+  function findSubtitleButton(site = getSite()) {
+    if (site === "youtube") {
+      return document.querySelector(
+        ".html5-video-player .ytp-subtitles-button, #movie_player .ytp-subtitles-button"
+      );
+    }
+    if (site === "bilibili") {
+      return document.querySelector(".bpx-player-ctrl-subtitle");
+    }
+    return null;
+  }
+
+  function isUsableButton(button) {
+    if (!button) return false;
+    const style = window.getComputedStyle(button);
+    return style.display !== "none" && style.visibility !== "hidden" &&
+      !button.disabled && button.getAttribute("aria-disabled") !== "true";
+  }
+
+  function getButtonEnabled(button) {
+    if (!button) return null;
+    const pressed = button.getAttribute("aria-pressed");
+    if (pressed != null) return pressed === "true";
+    const stateText = `${button.className || ""} ${button.getAttribute("aria-label") || ""} ${button.getAttribute("title") || ""}`;
+    if (/(active|selected|enabled|open|关闭字幕|隐藏字幕|hide captions)/i.test(stateText)) return true;
+    if (/(disabled|off|开启字幕|显示字幕|show captions)/i.test(stateText)) return false;
+    return null;
+  }
+
+  function getSubtitleButtonState() {
+    const site = getSite();
+    const button = findSubtitleButton(site);
+    const tracks = site === "youtube" ? getYouTubeCaptionTracks() : [];
+    const languages = [...new Set(tracks.map((track) => track.lang).filter(Boolean))];
+    const usableTracks = tracks.filter((track) => !(track.kind === "asr" && /^zh(?:-|$)/i.test(track.lang || "")));
+    return {
+      site,
+      available: isUsableButton(button),
+      enabled: getButtonEnabled(button),
+      trackCount: tracks.length,
+      usableTrackCount: usableTracks.length,
+      languages,
+      tracks: tracks.map((track) => ({ lang: track.lang, name: track.name, kind: track.kind })),
+    };
+  }
+
+  let lastButtonState = "";
+  let buttonObserver = null;
+  let buttonAttributeObserver = null;
+  let buttonReportTimer = null;
+
+  function reportSubtitleButtonState() {
+    const state = getSubtitleButtonState();
+    const serialized = JSON.stringify(state);
+    if (serialized === lastButtonState) return;
+    lastButtonState = serialized;
+    window.postMessage({ source: SOURCE, type: "rt-subtitle-button-state", state }, "*");
+  }
+
+  function scheduleSubtitleButtonStateReport() {
+    if (buttonReportTimer) return;
+    buttonReportTimer = setTimeout(() => {
+      buttonReportTimer = null;
+      const button = findSubtitleButton();
+      buttonAttributeObserver?.disconnect();
+      if (button) {
+        buttonAttributeObserver = new MutationObserver(reportSubtitleButtonState);
+        buttonAttributeObserver.observe(button, {
+          attributes: true,
+          attributeFilter: ["class", "style", "disabled", "aria-disabled", "aria-pressed", "aria-label", "title"],
+        });
+      }
+      reportSubtitleButtonState();
+    }, 80);
+  }
+
+  function startSubtitleButtonWatcher() {
+    if (buttonObserver) return;
+    const root = document.documentElement || document;
+    buttonObserver = new MutationObserver(scheduleSubtitleButtonStateReport);
+    buttonObserver.observe(root, { childList: true, subtree: true });
+    scheduleSubtitleButtonStateReport();
+  }
+
+  function enableYouTubeSubtitle() {
+    const state = getSubtitleButtonState();
+    if (state.site !== "youtube") return { ok: false, reason: "not-youtube", state };
+    if (!state.trackCount) return { ok: false, reason: "no-caption-track", state };
+    if (!state.usableTrackCount) return { ok: false, reason: "only-chinese-ai", state };
+    const button = findSubtitleButton("youtube");
+    if (!isUsableButton(button)) return { ok: false, reason: "button-unavailable", state };
+    if (state.enabled === true) return { ok: true, clicked: false, state };
+    button.click();
+    scheduleSubtitleButtonStateReport();
+    return { ok: true, clicked: true, state };
+  }
+
   // ---------- 桥接：响应 content script 的探测请求 ----------
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
@@ -104,6 +207,19 @@
         { source: SOURCE, type: "rt-subtitle-tracks", tracks, requestId: data.requestId || null },
         "*"
       );
+    } else if (data.type === "rt-subtitle-button-state") {
+      window.postMessage(
+        { source: SOURCE, type: "rt-subtitle-button-state", state: getSubtitleButtonState() },
+        "*"
+      );
+    } else if (data.type === "rt-subtitle-enable-youtube") {
+      const result = enableYouTubeSubtitle();
+      window.postMessage(
+        { source: SOURCE, type: "rt-subtitle-enable-result", result, requestId: data.requestId || null },
+        "*"
+      );
     }
   });
+
+  startSubtitleButtonWatcher();
 })();

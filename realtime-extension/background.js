@@ -5,6 +5,7 @@
 importScripts("local-asr/transport.js");
 
 const DEFAULT_ASR_WS = "ws://127.0.0.1:8765/ws";
+const DEFAULT_REALTIME_TALK_WS = "ws://127.0.0.1:8780/ws";
 
 // ---------- 账号认证 ----------
 // 登录地址和 API 基地址集中配置，后续替换服务端时只需修改这里。
@@ -26,10 +27,14 @@ function normalizeAuthState(value) {
   if (!source || typeof source !== "object") return null;
   const token = String(source.token || source.accessToken || "").trim();
   const refreshToken = String(source.refreshToken || "").trim();
+  // The auth service may provide a login-session identifier. Keep it
+  // separate from the realtime server's generated sessionId.
+  const authSessionId = String(source.authSessionId || source.sessionId || source.loginSessionId || "").trim();
   if (!token && !refreshToken) return null;
   return {
     token,
     refreshToken,
+    authSessionId,
     user: source.user && typeof source.user === "object" ? source.user : null,
     deviceId: String(source.deviceId || "").trim(),
     updatedAt: Number(source.updatedAt || 0) || 0,
@@ -81,6 +86,7 @@ async function saveAuthFromPage(value) {
   if (previous
       && previous.token === pageAuth.token
       && previous.refreshToken === pageAuth.refreshToken
+      && previous.authSessionId === pageAuth.authSessionId
       && previous.deviceId === pageAuth.deviceId
       && sameUser) {
     stopAuthPagePolling();
@@ -169,6 +175,7 @@ async function refreshAuthState(force = false) {
         refreshToken: payload.refreshToken || current.refreshToken,
         user: payload.user || current.user,
         deviceId: payload.deviceId || deviceId,
+        authSessionId: payload.authSessionId || payload.sessionId || payload.loginSessionId || current.authSessionId,
       });
       if (!next) throw new Error("refresh response missing token");
       return await writeAuthState({ ...next, refreshedAt: Date.now() });
@@ -232,6 +239,7 @@ let pcmSampleRate = null;
 let activeScheme = null;
 let activePort = null;
 let activeTabId = null;
+let activeAsrSessionId = null;
 let sessionConfig = null;
 let asrState = "idle";
 let autoScrollEnabled = true;
@@ -248,6 +256,149 @@ let bArmed = false;
 let bGotUrl = null;
 let bTargetTabId = null;
 let bTimer = null;
+
+// realtime-talk 使用与 ASR 相同的后台连接所有权模型。
+let realtimeTalkWs = null;
+let realtimeTalkActivePort = null;
+let realtimeTalkActiveTabId = null;
+let realtimeTalkSessionId = null;
+let realtimeTalkReady = false;
+let realtimeTalkExpectedClose = false;
+let realtimeTalkOpChain = Promise.resolve();
+
+function serializeRealtimeTalkOp(task) {
+  const run = realtimeTalkOpChain.then(task, task);
+  realtimeTalkOpChain = run.then(() => {}, () => {});
+  return run;
+}
+
+function sendRealtimeTalkPort(port, message) {
+  try { port?.postMessage(message); } catch (_error) {}
+}
+
+async function closeRealtimeTalkWs(reason = "client_stop") {
+  const socket = realtimeTalkWs;
+  if (!socket) {
+    realtimeTalkSessionId = null;
+    realtimeTalkReady = false;
+    return;
+  }
+  realtimeTalkExpectedClose = true;
+  realtimeTalkReady = false;
+  const waitForClose = new Promise((resolve) => {
+    let settled = false;
+    const finish = () => { if (!settled) { settled = true; resolve(); } };
+    const timer = setTimeout(finish, 2000);
+    socket.addEventListener("close", () => { clearTimeout(timer); finish(); }, { once: true });
+  });
+  try {
+    if (socket.readyState === WebSocket.OPEN) {
+      try { socket.send(JSON.stringify({ type: "session.stop", reason })); } catch (_error) {}
+    }
+    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
+      try { socket.close(1000, String(reason).slice(0, 120)); } catch (_error) {}
+    }
+  } finally {
+    await waitForClose;
+    if (realtimeTalkWs === socket) {
+      realtimeTalkWs = null;
+      realtimeTalkSessionId = null;
+      realtimeTalkExpectedClose = false;
+    }
+  }
+}
+
+async function ensureRealtimeTalkWs(startMessage) {
+  if (realtimeTalkWs && (realtimeTalkWs.readyState === WebSocket.OPEN || realtimeTalkWs.readyState === WebSocket.CONNECTING)) return;
+  const socket = new WebSocket(DEFAULT_REALTIME_TALK_WS);
+  realtimeTalkWs = socket;
+  realtimeTalkReady = false;
+  realtimeTalkExpectedClose = false;
+  socket.binaryType = "arraybuffer";
+  socket.onopen = () => {
+    if (realtimeTalkWs !== socket) return;
+    sendRealtimeTalkPort(realtimeTalkActivePort, { type: "realtime-talk.transport", state: "connected" });
+    socket.send(JSON.stringify({
+      ...startMessage,
+      type: "session.start",
+      forceNew: undefined,
+    }));
+  };
+  socket.onmessage = ({ data }) => {
+    if (realtimeTalkWs !== socket || typeof data !== "string") return;
+    let event;
+    try { event = JSON.parse(data); } catch (_error) { return; }
+    if (event.type === "session.accepted") realtimeTalkSessionId = event.realtimeSessionId || event.sessionId || null;
+    if (event.type === "session.ready") realtimeTalkReady = true;
+    sendRealtimeTalkPort(realtimeTalkActivePort, { type: "realtime-talk.event", event });
+  };
+  socket.onerror = () => {
+    if (realtimeTalkWs !== socket) return;
+    sendRealtimeTalkPort(realtimeTalkActivePort, { type: "realtime-talk.closed", reason: "connect_error" });
+  };
+  socket.onclose = (event) => {
+    if (realtimeTalkWs !== socket) return;
+    const expected = realtimeTalkExpectedClose;
+    realtimeTalkWs = null;
+    realtimeTalkSessionId = null;
+    realtimeTalkReady = false;
+    realtimeTalkExpectedClose = false;
+    sendRealtimeTalkPort(realtimeTalkActivePort, {
+      type: "realtime-talk.closed",
+      code: event.code,
+      expected,
+    });
+  };
+}
+
+async function handleRealtimeTalkPortMessage(port, message) {
+  if (!message || !message.type) return;
+  if (message.type === "session.start") {
+    await serializeRealtimeTalkOp(async () => {
+      const forceNew = message.forceNew === true;
+      const oldPort = realtimeTalkActivePort;
+      if (forceNew && (realtimeTalkWs || oldPort)) {
+        sendRealtimeTalkPort(oldPort, { type: "realtime-talk.replaced", sessionId: realtimeTalkSessionId });
+        realtimeTalkActivePort = null;
+        realtimeTalkActiveTabId = null;
+        await closeRealtimeTalkWs("force-new");
+      } else if (oldPort && oldPort !== port) {
+        sendRealtimeTalkPort(port, { type: "realtime-talk.busy", activeTabId: realtimeTalkActiveTabId, sessionId: realtimeTalkSessionId });
+        return;
+      }
+      realtimeTalkActivePort = port;
+      realtimeTalkActiveTabId = port.sender?.tab?.id ?? null;
+      await ensureRealtimeTalkWs({ ...message, forceNew: undefined });
+    });
+    return;
+  }
+  if (message.type === "pcm") {
+    if (port !== realtimeTalkActivePort || !realtimeTalkReady || !realtimeTalkWs || realtimeTalkWs.readyState !== WebSocket.OPEN) return;
+    if (message.data instanceof ArrayBuffer) realtimeTalkWs.send(message.data);
+    return;
+  }
+  if (message.type === "client.log") {
+    if (port === realtimeTalkActivePort && realtimeTalkWs?.readyState === WebSocket.OPEN) realtimeTalkWs.send(JSON.stringify(message));
+    return;
+  }
+  if (message.type === "session.stop" && port === realtimeTalkActivePort) {
+    await serializeRealtimeTalkOp(async () => {
+      realtimeTalkActivePort = null;
+      realtimeTalkActiveTabId = null;
+      await closeRealtimeTalkWs(message.reason || "client_stop");
+    });
+  }
+}
+
+function handleRealtimeTalkPortDisconnect(port) {
+  if (realtimeTalkActivePort !== port) return;
+  void serializeRealtimeTalkOp(async () => {
+    if (realtimeTalkActivePort !== port) return;
+    realtimeTalkActivePort = null;
+    realtimeTalkActiveTabId = null;
+    await closeRealtimeTalkWs("port-disconnect");
+  });
+}
 
 function addLog(message) {
   const t = new Date().toTimeString().slice(0, 8);
@@ -425,6 +576,7 @@ async function ensureWS(config = sessionConfig) {
       return;
     }
     if (message.type === "session.ready") {
+      activeAsrSessionId = message.sessionId || null;
       pcmReady = true;
       // generation > 1 说明不是首次连接：包括 scheduleReconnect、pcm 触发的
       // ensureWS 重建（reconnectAttempts 仍为 0）等所有非首次路径，
@@ -511,6 +663,7 @@ async function ensureWS(config = sessionConfig) {
   socket.onclose = (event) => {
     if (ws !== socket) return;
     ws = null;
+    activeAsrSessionId = null;
     addLog(`ASR WebSocket close code=${event.code} reason=${event.reason || "none"} intentional=${intentionalClose}`);
     const wasIntentional = intentionalClose;
     intentionalClose = false;
@@ -557,6 +710,7 @@ async function stopAsrSession(reason = "stop") {
     }
   }
   ws = null;
+  activeAsrSessionId = null;
   rejectWsReady(new Error(`ASR 会话已停止: ${reason}`));
   setAsrState("stopped", reason);
 }
@@ -621,6 +775,24 @@ async function handlePortMessage(port, scheme, message) {
 
   if (message.type === "SESSION_START") {
     await serializeSessionOp(async () => {
+      const forceNew = message.forceNew === true;
+      if (forceNew && (activeScheme || ws || activePort)) {
+        const replacedTabId = activeTabId;
+        activePort = null;
+        activeScheme = null;
+        activeTabId = null;
+        sessionConfig = null;
+        clearPortGrace();
+        addLog(`${scheme} 手动接管，强制关闭旧 ASR WS`);
+        await stopAsrSession("force-new");
+        if (Number.isInteger(replacedTabId) && replacedTabId !== port.sender?.tab?.id) {
+          sendToTab(replacedTabId, {
+            type: "ASR_STATUS",
+            state: "stopped",
+            text: "ASR 已被新会话接管，旧的 WS 已关闭",
+          });
+        }
+      }
       if (activePort && activePort !== port) {
         const newTabId = port.sender?.tab?.id;
         const sameTab = activeTabId !== null && Number.isInteger(newTabId) && newTabId === activeTabId;
@@ -660,7 +832,7 @@ async function handlePortMessage(port, scheme, message) {
       activeScheme = scheme;
       activePort = port;
       activeTabId = port.sender?.tab?.id ?? (scheme === "B" ? bTargetTabId : null);
-      const sampleRate = Number(message.sampleRate) || 48000;
+      const sampleRate = Number(message.sampleRate) || 16000;
       sessionConfig = { scheme, sampleRate, tabId: activeTabId, settings: chrome.storage.local.get("asrMode") };
       stats[scheme] = { chunks: 0, bytes: 0 };
       asrMap = {};
@@ -725,6 +897,15 @@ async function handlePortMessage(port, scheme, message) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === "realtime-talk") {
+    port.onMessage.addListener((message) => {
+      handleRealtimeTalkPortMessage(port, message).catch((error) => {
+        sendRealtimeTalkPort(port, { type: "realtime-talk.closed", reason: error.message || String(error) });
+      });
+    });
+    port.onDisconnect.addListener(() => handleRealtimeTalkPortDisconnect(port));
+    return;
+  }
   if (port.name !== "pcm-A" && port.name !== "pcm-B") return;
   const scheme = port.name === "pcm-A" ? "A" : "B";
   port.onMessage.addListener((message) => {
@@ -734,9 +915,8 @@ chrome.runtime.onConnect.addListener((port) => {
   });
   port.onDisconnect.addListener(() => {
     if (activePort !== port) return;
-    // 方案3：port 断开不再立即销毁会话（SPA 路由切换、页面刷新等场景）。
-    // 只释放端口引用并进入宽限期；宽限期内同 tab 重连时 SESSION_START
-    // 走 ensureWS 早退路径，直接复用现有 WS 与 engine 流。
+    // 页面刷新保持现有宽限期复用逻辑。只有手动字幕刷新发送 forceNew
+    // 时才强制关闭旧 ASR WS。
     activePort = null;
     if (!activeScheme) return;
     addLog(`端口断开，${PORT_GRACE_MS / 1000}s 宽限期内保持 ASR 会话等待重连`);
@@ -827,6 +1007,13 @@ async function onMediaRequest(details) {
 // ---------- popup / content 消息 ----------
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
+
+  if (message.type === "OPEN_EXTENSION_OPTIONS") {
+    chrome.runtime.openOptionsPage()
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
 
   if (message.type === "AUTH_OPEN_LOGIN") {
     openAuthLoginTab()
@@ -941,6 +1128,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       asrState,
       activeScheme,
       activeTabId,
+      activeAsrSessionId,
+      realtimeTalkActiveTabId,
+      realtimeTalkSessionId,
       autoScrollEnabled,
     });
     return true;

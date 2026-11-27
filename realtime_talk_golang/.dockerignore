@@ -1,0 +1,5 @@
+# 只送构建必需物进上下文：Dockerfile + linux 二进制
+*
+!docker/
+!docker/Dockerfile
+!docker/realtime-talk-golang-linux

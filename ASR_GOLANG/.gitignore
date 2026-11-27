@@ -1,0 +1,8 @@
+# 运行日志
+logs/
+
+# Docker 构建产物（可复现生成，不提交二进制）
+#   asr-gateway-linux:  宿主交叉编译  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o docker/asr-gateway-linux ./cmd/gateway
+#   sherpa-cuda-linux.tar.bz2: docker/download_parts.ps1 分段下载（GitHub release v2.0.1 linux-x64-gpu）
+docker/asr-gateway-linux
+docker/sherpa-cuda-linux.tar.bz2

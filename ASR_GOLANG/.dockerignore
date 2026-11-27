@@ -1,0 +1,7 @@
+# Build context whitelist: only what docker/Dockerfile COPYs (context = ASR_GOLANG root).
+*
+!docker/Dockerfile
+!docker/sherpa-cuda-linux.tar.bz2
+!docker/asr-gateway-linux
+!workers/cpp/real_worker.cpp
+!workers/cpp/worker_protocol.hpp

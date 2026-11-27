@@ -22,6 +22,10 @@
         <span id="accountLabel">未登录</span>
       </a>
       <div class="header-actions">
+        <button id="btnExtensionToggle" class="extension-toggle" type="button" role="switch" aria-checked="true" title="关闭扩展">
+          <span class="extension-toggle-track" aria-hidden="true"><span class="extension-toggle-thumb"></span></span>
+          <span class="sr-only">扩展开关</span>
+        </button>
         <button id="btnSettings" class="icon-button" title="打开扩展设置">⚙</button>
       </div>
     </header>
@@ -42,11 +46,8 @@
             <option value="web">网站字幕</option>
           </select>
         </div>
-        <button id="btnStop" class="stop-card" title="停止当前方案并清空字幕">
-          <span class="stop-icon">■</span><span>停止</span>
-        </button>
       </div>
-      <div class="mode-hint">三种方案互斥，切换时会重新建立当前字幕时间线</div>
+      <div class="mode-hint">三种方案互斥，切换时会关闭旧流并建立新的字幕会话</div>
       <div class="mode-status-row">
         <div class="mode-status-label">
           <span id="modeStatusDot" class="connection-dot error"></span>
@@ -86,7 +87,7 @@
       </div>
       <div class="min-select-container realtime-talk-select-container">
         <select id="realtimeTalkModel" class="min-select" aria-label="实时对话模型">
-          <option value="qwen3.8-omni-flash-realtime">千问实时对话</option>
+          <option value="qwen-audio-3.1-realtime-flash">千问实时对话</option>
         </select>
       </div>
       <div class="realtime-talk-hint">WebSocket 实时语音 · 后端服务连接后可开始</div>
