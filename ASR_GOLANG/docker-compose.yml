@@ -9,7 +9,7 @@ services:
     ports:
       - "8765:8765"
     volumes:
-      - ../realtime-extension/local-asr/model:/models/asr:ro
+      - ./models/sherpa-onnx-streaming-zipformer-en-2023-06-26:/models/asr:ro
       - ./logs:/app/logs
     gpus: all
     restart: unless-stopped

@@ -31,15 +31,15 @@ WebSocket，再创建新的 WebSocket。浏览器页面自动刷新仍按原有�
 C++ worker：
 
 ```powershell
-cd D:\VideoDownload\ASR_GOLANG
+cd ASR_GOLANG
 & .\workers\cpp\build.ps1
 ```
 
 ```powershell
-cd D:\VideoDownload\ASR_GOLANG
+cd ASR_GOLANG
 $env:ASR_GOLANG_ADDR = "127.0.0.1:8765"
 $env:ASR_WORKERS = "127.0.0.1:9101,127.0.0.1:9102,127.0.0.1:9103"
-$env:ASR_MODEL_DIR = "D:\VideoDownload\ASR\models\sherpa-onnx-streaming-zipformer-en-2023-06-26"
+$env:ASR_MODEL_DIR = "<sherpa-onnx 模型目录，如 sherpa-onnx-streaming-zipformer-en-2023-06-26>"
 go mod tidy
 go run .\cmd\gateway
 ```
@@ -84,14 +84,14 @@ stream，连续音频帧不会串到另一个 session；同一个 WebSocket 的�
 headers/import libraries，然后用 Visual Studio x64 编译：
 
 ```powershell
-cd D:\VideoDownload\ASR_GOLANG
+cd ASR_GOLANG
 & .\workers\cpp\build.ps1
 ```
 
 启动真实 worker：
 
 ```powershell
-$env:ASR_MODEL_DIR = "D:\VideoDownload\ASR\models\sherpa-onnx-streaming-zipformer-en-2023-06-26"
+$env:ASR_MODEL_DIR = "<sherpa-onnx 模型目录，如 sherpa-onnx-streaming-zipformer-en-2023-06-26>"
 $env:ASR_PROVIDER = "cpu"
 $env:ASR_NUM_THREADS = "2"
 & .\workers\cpp\bin\sherpa_worker.exe 9101
@@ -100,7 +100,7 @@ $env:ASR_NUM_THREADS = "2"
 另一个终端启动 Gateway：
 
 ```powershell
-cd D:\VideoDownload\ASR_GOLANG
+cd ASR_GOLANG
 $env:ASR_GOLANG_ADDR = "127.0.0.1:8766"
 $env:ASR_WORKERS = "127.0.0.1:9101"
 go run .\cmd\gateway

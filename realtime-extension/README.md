@@ -42,6 +42,6 @@
 
 ## 内置资源
 
-- `local-asr/model` 使用 [Zipformer EN 2023-06-26](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/tree/main) 的 `chunk-16-left-128` INT8 encoder、decoder、joiner 和 `tokens.txt`。三个 ONNX 文件在包内使用简短文件名。模型许可为 Apache-2.0。
+- `local-asr/model` 使用 [Zipformer EN 20M 2023-02-17](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/tree/main) 的 INT8 encoder、decoder、joiner 和 `tokens.txt`（WASM 环境优先速度与内存占用；准确率由远程 WS 服务的 70M 模型保证）。三个 ONNX 文件在包内使用简短文件名。模型许可为 Apache-2.0。
 - `local-asr/vendor` 包含 [@sherpaw/asr 0.3.0](https://www.npmjs.com/package/@sherpaw/asr/v/0.3.0) 发布的浏览器模块、WASM 和 Apache-2.0 许可证。
 - `local-moonshine/vendor` 和 `local-moonshine/model-files` 为 Moonshine 官方 WASM 运行时和 Small Streaming 英文量化模型的遗留探索（Moonshine 属于远程 WS 方案的服务端 `server.py`，扩展内置侧不再使用）；`local-moonshine-single` 目录保留为遗留探索，多线程 WASM 需要跨源隔离的独立顶层页面，扩展 offscreen 页面无法稳定启动。

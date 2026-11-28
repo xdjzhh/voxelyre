@@ -20,7 +20,7 @@ environment variables override values from the file. The old Python
 `realtime-talk` directory is not a runtime dependency.
 
 ```powershell
-cd D:\VideoDownload\VideoDownload\realtime_talk_golang
+cd realtime_talk_golang
 go mod download
 go run .
 ```

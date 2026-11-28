@@ -466,7 +466,11 @@ int main(int argc, char** argv) {
   }
 #endif
   try {
-    const auto model_dir = fs::path(env_or("ASR_MODEL_DIR", "D:\\VideoDownload\\ASR\\models\\sherpa-onnx-streaming-zipformer-en-2023-06-26"));
+    const char* model_dir_env = std::getenv("ASR_MODEL_DIR");
+    if (model_dir_env == nullptr || *model_dir_env == '\0') {
+      throw std::runtime_error("ASR_MODEL_DIR must be set to the sherpa-onnx model directory");
+    }
+    const auto model_dir = fs::path(model_dir_env);
     const auto provider = env_or("ASR_PROVIDER", "cpu");
     const auto threads = env_int("ASR_NUM_THREADS", 2);
     const auto port = env_int("ASR_WORKER_PORT", argc > 1 ? std::atoi(argv[1]) : 9101);

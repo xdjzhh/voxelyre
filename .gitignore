@@ -55,4 +55,4 @@ realtime_talk_golang/*.test
 realtime_talk_golang/docker/realtime-talk-golang-linux
 
 # ASR model weights (large binaries)
-realtime-extension/local-asr/model/*.onnx
+
