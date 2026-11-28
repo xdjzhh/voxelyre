@@ -3,7 +3,7 @@ const save = document.getElementById("save");
 const status = document.getElementById("status");
 
 chrome.storage.local.get(["asrUrl"], (result) => {
-  input.value = result.asrUrl || "ws://127.0.0.1:8765/ws";
+  input.value = result.asrUrl || globalThis.VOXELYRE_ASR_WS;
 });
 
 save.addEventListener("click", async () => {

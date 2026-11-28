@@ -4,6 +4,7 @@ __pycache__/
 *.pyd
 .env
 **/.env
+!nginx/.env
 .venv/
 venv/
 env/

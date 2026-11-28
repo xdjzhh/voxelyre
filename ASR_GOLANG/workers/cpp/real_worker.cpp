@@ -409,14 +409,18 @@ class ModelInstance {
               << ",\"text\":\"" << json_escape(text)
               << "\",\"complete\":" << (endpoint ? "true" : "false") << "}";
       output.push_back({Kind::Result, session_id, payload.str()});
-      if (endpoint) {
-        ++state.segment_index;
-        state.segment_start = state.audio_seconds;
-        state.last_text.clear();
-        SherpaOnnxOnlineStreamReset(recognizer_, state.stream);
-      } else {
+      if (!endpoint) {
         state.last_text = text;
       }
+    }
+    // Reset on every endpoint, including silence-only endpoints. The previous
+    // Python engine reset the stream in both cases. Leaving an empty endpoint
+    // open carries stale decoder context into the next utterance.
+    if (endpoint) {
+      if (!text.empty()) ++state.segment_index;
+      state.segment_start = state.audio_seconds;
+      state.last_text.clear();
+      SherpaOnnxOnlineStreamReset(recognizer_, state.stream);
     }
     SherpaOnnxDestroyOnlineRecognizerResult(result);
     return output;

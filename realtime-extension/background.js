@@ -1,11 +1,17 @@
 // MV3 后台 service worker：
-// A：接收页面 AudioWorklet 的 PCM，直连 ASR。
+importScripts("gateway-config.js");
+
+// A：接收页面 AudioWorklet 的 PCM，经 Nginx 网关连接 ASR。
 // B：仅在 A 不可用时尝试抓取可独立播放的媒体直链并由 offscreen 陪播。
 
 importScripts("local-asr/transport.js");
 
-const DEFAULT_ASR_WS = "ws://127.0.0.1:8765/ws";
-const DEFAULT_REALTIME_TALK_WS = "ws://127.0.0.1:8780/ws";
+const DEFAULT_ASR_WS = globalThis.VOXELYRE_ASR_WS;
+const DEFAULT_REALTIME_TALK_WS = globalThis.VOXELYRE_REALTIME_TALK_WS;
+const LEGACY_ASR_WS_URLS = new Set([
+  "ws://127.0.0.1:8765/ws",
+  "ws://localhost:8765/ws",
+]);
 
 // ---------- 账号认证 ----------
 // 登录地址和 API 基地址集中配置，后续替换服务端时只需修改这里。
@@ -455,7 +461,12 @@ function setAsrState(state, detail = "") {
 
 async function getAsrUrl() {
   const result = await chrome.storage.local.get("asrUrl");
-  return result.asrUrl || DEFAULT_ASR_WS;
+  const storedUrl = String(result.asrUrl || "").trim();
+  if (!storedUrl || LEGACY_ASR_WS_URLS.has(storedUrl)) {
+    if (storedUrl) await chrome.storage.local.set({ asrUrl: DEFAULT_ASR_WS });
+    return DEFAULT_ASR_WS;
+  }
+  return storedUrl;
 }
 
 function wsSendJson(value) {

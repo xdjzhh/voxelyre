@@ -12,14 +12,15 @@
     <p class="subtitle">连接设置会应用到下一次 ASR 会话。</p>
     <section class="settings-card">
       <label for="asr">远程 ASR WebSocket</label>
-      <input id="asr" type="url" placeholder="ws://127.0.0.1:8765/ws">
-      <p>例如：<code>ws://127.0.0.1:8765/ws</code></p>
+      <input id="asr" type="url" placeholder="ws://127.0.0.1/asr/ws">
+      <p>例如：<code>ws://127.0.0.1/asr/ws</code></p>
       <div class="actions">
         <button id="save" class="primary">保存设置</button>
         <span id="status" role="status"></span>
       </div>
     </section>
   </main>
+  <script src="gateway-config.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

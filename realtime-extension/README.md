@@ -11,7 +11,11 @@
 | 路径 | 识别后端 | 数据通路 |
 |---|---|---|
 | **内置模型** | offscreen Worker 内的 Zipformer EN INT8（流式，扩展包内自带模型） | content ↔ offscreen 直连端口（`pcm-local`），数据面不经过 Service Worker，不受 SW 30s 空闲回收影响 |
-| **远程WS** | 本地 Python 服务 `../ASR/server.py`（sherpa-onnx + Moonshine，WebSocket `ws://127.0.0.1:8765/ws`） | content port → background SW → WebSocket；服务端 5s `asr.heartbeat` + 客户端 10s keepalive 双向保活 |
+| **远程WS** | Nginx 网关（本地验证使用 `ws://127.0.0.1/asr/ws`，生产环境修改 `gateway-config.js`） | content port → background SW → Nginx → ASR_GOLANG；服务端 5s `asr.heartbeat` + 客户端 10s keepalive 双向保活 |
+
+网关地址集中在 `gateway-config.js`。生产环境切换域名时，将
+`VOXELYRE_GATEWAY_WS_BASE` 改为 `wss://<网关域名>`，并在 `manifest.json`
+的 `host_permissions` 中加入对应的 `https://<网关域名>/*`。
 | **网站字幕** | 无需识别——劫持原网站自己的字幕请求（参照沉浸式翻译的获取思路，只取不译） | `inject.js`（MAIN world）钩 XHR/fetch 捕获字幕 URL（YouTube `timedtext` / B站 `aisubtitle.hdslb.com`）→ content 桥接 → 后台代抓整份文档（`SUBTITLE_DOC` 回推）→ 解析 JSON3/XML/B站JSON/VTT。YouTube 会主动读取 `captionTracks` 并在存在字幕轨道时自动打开 CC；Bilibili 只监控字幕按钮可用性，不主动点击。 |
 
 字幕按钮与语言探测：YouTube 会返回当前播放器发现的所有字幕语言和 `asr`（AI 自动生成）标记，再按“人工轨道优先、中文/英文次优先”选择一条加载；当前扩展面向英文 ASR，如果只剩 `zh* + asr` 中文 AI 轨道，则跳过网站字幕并继续使用英文 ASR。Bilibili 当前只能看到播放器按钮状态和实际发出的字幕 URL，不能在未请求字幕前枚举全部语言。
@@ -42,6 +46,6 @@
 
 ## 内置资源
 
-- `local-asr/model` 使用 [Zipformer EN 20M 2023-02-17](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/tree/main) 的 INT8 encoder、decoder、joiner 和 `tokens.txt`（WASM 环境优先速度与内存占用；准确率由远程 WS 服务的 70M 模型保证）。三个 ONNX 文件在包内使用简短文件名。模型许可为 Apache-2.0。
+- `local-asr/model` 使用 [Zipformer EN 20M 2023-02-17](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/tree/main) 的 INT8 encoder、decoder、joiner 和 `tokens.txt`。worker 使用与该模型匹配的 `zipformer` 配置。WASM 环境优先速度与内存占用，远程 WS 服务使用 ASR_GOLANG 的 70M 模型。三个 ONNX 文件在包内使用简短文件名。模型许可为 Apache-2.0。
 - `local-asr/vendor` 包含 [@sherpaw/asr 0.3.0](https://www.npmjs.com/package/@sherpaw/asr/v/0.3.0) 发布的浏览器模块、WASM 和 Apache-2.0 许可证。
 - `local-moonshine/vendor` 和 `local-moonshine/model-files` 为 Moonshine 官方 WASM 运行时和 Small Streaming 英文量化模型的遗留探索（Moonshine 属于远程 WS 方案的服务端 `server.py`，扩展内置侧不再使用）；`local-moonshine-single` 目录保留为遗留探索，多线程 WASM 需要跨源隔离的独立顶层页面，扩展 offscreen 页面无法稳定启动。

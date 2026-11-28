@@ -15,7 +15,9 @@ async function loadRecognizer() {
     if (!response.ok) throw new Error(`无法加载内置模型文件 ${name}: ${response.status}`);
     module.FS_createDataFile("/", name, new Uint8Array(await response.arrayBuffer()), true, false, true);
   }
-  return createOnlineRecognizer(module, { modelConfig: { debug: 0, modelType: "zipformer2" } });
+  // The bundled 20M model reports model_type=zipformer. Using zipformer2
+  // makes sherpa-onnx abort while reading its encoder metadata.
+  return createOnlineRecognizer(module, { modelConfig: { debug: 0, modelType: "zipformer" } });
 }
 
 function emit(session, event) {
