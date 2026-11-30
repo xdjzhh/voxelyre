@@ -52,6 +52,7 @@ ENV LD_LIBRARY_PATH=/opt/sherpa/lib:/opt/cuda-libs:/opt/nvidia-libs/nvidia/cudnn
 ENV ASR_GOLANG_ADDR=0.0.0.0:8765 \
     ASR_WORKER_BINARY=/opt/worker/sherpa_worker \
     ASR_MODEL_DIR=/models/asr \
+    ASR_PUNCT_MODEL_DIR=/models/punct \
     ASR_AUTO_START_WORKERS=1 \
     ASR_LOG_FILE=/app/logs/asr-golang.log
 

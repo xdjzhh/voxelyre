@@ -2,11 +2,26 @@
 import { createOnlineRecognizer, initASRModule } from "./vendor/package/dist/index.js";
 
 let recognizerPromise;
-let current;
-let pending = Promise.resolve();
+const states = new Map();
+const queues = new Map();
 // 全局单调递增分段序号：跨会话/原地重置永不回卷，
 // 保证 segmentId 全局唯一，避免 content 侧按 id 替换时覆盖历史字幕行。
 let segmentSeq = 0;
+
+function resetStreamForGap(state, droppedAudioSeconds) {
+  if (!state) return;
+  state.recognizer.reset(state.stream);
+  state.seconds += Math.max(0, droppedAudioSeconds || 0);
+  state.segment = ++segmentSeq;
+  state.start = state.seconds;
+  state.lastText = "";
+  state.meta = null;
+  emit(state.session, {
+    type: "asr.gap",
+    droppedAudioSeconds: Math.max(0, droppedAudioSeconds || 0),
+    reason: "local PCM queue exceeded 20 seconds",
+  });
+}
 
 async function loadRecognizer() {
   const module = await initASRModule();
@@ -33,15 +48,16 @@ function decode(state, final = false) {
     state.passCount++;
   }
   const text = recognizer.getResult(stream).text.trim();
+  const displayText = text.toLowerCase();
   const endpoint = !final && recognizer.isEndpoint(stream);
   const complete = final || endpoint;
-  if (text && (complete || text !== state.lastText)) {
+  if (displayText && (complete || displayText !== state.lastText)) {
     emit(state.session, {
       type: complete ? "subtitle.final" : "subtitle.partial",
       segmentId: `local-${state.session}-${state.segment}`,
-      start: state.start, end: state.seconds, text, complete,
+      start: state.start, end: state.seconds, text: displayText, complete,
     });
-    state.lastText = text;
+    state.lastText = displayText;
     state.lastEventTime = performance.now();
     state.lastEventEnd = state.seconds;
     state.eventCount++;
@@ -57,29 +73,30 @@ function decode(state, final = false) {
 async function handle({ session, control, pcm, disconnect }) {
   if (control?.type === "session.start") {
     // #region debug-point worker-session-start
-    console.info("[DBG:worker-session-start]", { session, prevSession: current?.session ?? null, segmentSeq });
+    console.info("[DBG:worker-session-start]", { session, prevSession: states.get(session)?.session ?? null, segmentSeq });
     // #endregion
-    current?.stream.free();
-    current = null;
+    states.get(session)?.stream.free();
+    states.delete(session);
     emit(session, { type: "asr.state", state: "starting", detail: "加载内置 Zipformer INT8" });
     recognizerPromise ??= loadRecognizer().catch((error) => {
       recognizerPromise = null;
       throw error;
     });
     const recognizer = await recognizerPromise;
-    current = {
+    const state = {
       session, recognizer, stream: recognizer.createStream(), rate: control.sampleRate,
       seconds: 0, start: 0, segment: ++segmentSeq, lastText: "", lastLatency: -1,
       lastPassMs: 0, passCount: 0, lastEventEnd: 0, lastEventTime: 0, eventCount: 0,
     };
-    emit(session, { type: "session.ready", sampleRate: 16000, inputSampleRate: current.rate });
+    states.set(session, state);
+    emit(session, { type: "session.ready", sampleRate: 16000, inputSampleRate: state.rate });
     return;
   }
-  if (current?.session !== session) {
+  const state = states.get(session);
+  if (!state) {
     if (control?.type === "session.stop") postMessage({ session, closed: true });
     return;
   }
-  const state = current;
   if (disconnect || control?.type === "session.stop") {
     try {
       if (!disconnect) {
@@ -89,7 +106,7 @@ async function handle({ session, control, pcm, disconnect }) {
       }
     } finally {
       state.stream.free();
-      current = null;
+      states.delete(session);
       postMessage({ session, closed: true });
     }
   } else if (control?.type === "session.config") {
@@ -128,8 +145,44 @@ async function handle({ session, control, pcm, disconnect }) {
   }
 }
 
+async function drainSession(session) {
+  const queue = queues.get(session);
+  if (!queue || queue.processing) return;
+  queue.processing = true;
+  try {
+    while (queue.items.length) {
+      const item = queue.items.shift();
+      queue.audioMs = Math.max(0, queue.audioMs - item.audioMs);
+      await handle(item.data);
+    }
+  } catch (error) {
+    emit(session, { type: "error", error: error.message || String(error) });
+  } finally {
+    queue.processing = false;
+    if (!queue.items.length && !states.has(session)) queues.delete(session);
+  }
+}
+
 self.onmessage = ({ data }) => {
-  pending = pending.then(() => handle(data)).catch((error) => {
-    emit(data.session, { type: "error", error: error.message || String(error) });
-  });
+  const session = data.session;
+  let queue = queues.get(session);
+  if (!queue) {
+    queue = { items: [], audioMs: 0, processing: false };
+    queues.set(session, queue);
+  }
+  if (data.control?.type === "session.start" || data.disconnect) {
+    queue.items = [];
+    queue.audioMs = 0;
+  }
+  const state = states.get(session);
+  const audioMs = data.pcm ? ((data.pcm.byteLength / 2) / (state?.rate || 16000)) * 1000 : 0;
+  queue.items.push({ data, audioMs });
+  queue.audioMs += audioMs;
+  if (queue.audioMs >= 20_000) {
+    const droppedAudioSeconds = queue.audioMs / 1000;
+    queue.items = [];
+    queue.audioMs = 0;
+    resetStreamForGap(states.get(session), droppedAudioSeconds);
+  }
+  void drainSession(session);
 };

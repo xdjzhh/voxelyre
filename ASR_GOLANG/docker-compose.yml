@@ -10,9 +10,21 @@ services:
       - "8765:8765"
     volumes:
       - ./models/sherpa-onnx-streaming-zipformer-en-2023-06-26:/models/asr:ro
+      - ./models/sherpa-onnx-online-punct-en-2024-08-06:/models/punct:ro
+      - ./models/sherpa-onnx-moonshine-base-en-int8:/models/moonshine-offline:ro
       - ./logs:/app/logs
     gpus: all
     restart: unless-stopped
+    # 按 3 个 worker × 8 路 = 24 路 GPU 并发设的上限：空闲时每个 worker 约 1.2GB 常驻，
+    # 24 路满载下的增量未实测，内存上限取 8GB 留足余量（超限被 OOM 杀掉会连带该 worker 的 8 路）。
+    # CPU 给 12/16 核，其余留给 moonshine、nginx 和其他容器。上限只在打满时才生效。
+    deploy:
+      resources:
+        limits:
+          cpus: "12"
+          memory: 8g
+        reservations:
+          memory: 4g
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8765/health"]
       interval: 30s

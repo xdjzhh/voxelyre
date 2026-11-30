@@ -1,0 +1,4 @@
+# 模型目录下的所有文件按原始字节保存，禁止换行符转换（词表被改写会导致识别结果错误）
+ASR_GOLANG/models/** -text
+# 第二遍修正模型：单个 onnx 超过 GitHub 100MB 限制，走 Git LFS（克隆后需 git lfs pull）
+ASR_GOLANG/models/sherpa-onnx-moonshine-base-en-int8/*.onnx filter=lfs diff=lfs merge=lfs -text

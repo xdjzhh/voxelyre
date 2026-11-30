@@ -150,10 +150,12 @@ function appendTranscriptRecord(j, startSec, endSec) {
   const start = Number(startSec.toFixed(3));
   const end = Number(endSec.toFixed(3));
   const record = {
+    key,
     segmentId: j.segmentId,
     start,
     end,
     text,
+    revised: false,
     mode: currentMode,
   };
   // A seek can restart ASR with a new segmentId on the same timeline.
@@ -166,6 +168,22 @@ function appendTranscriptRecord(j, startSec, endSec) {
   if (duplicateIndex >= 0) transcriptState.historyRecords[duplicateIndex] = record;
   else transcriptState.historyRecords.push(record);
   transcriptState.historyRecords.sort((a, b) => a.start - b.start);
+}
+
+// 第二遍修正（带标点/大小写）到达时同步更新内存记录，跳转回放时才不会退回第一遍文本。
+function updateTranscriptRecordText(j, startSec) {
+  if (!transcriptState || transcriptState.discarded) return;
+  const text = String(j.text || "").trim();
+  if (!text) return;
+  const records = transcriptState.historyRecords;
+  const key = `${subtitleSessionKey}:${j.segmentId}`;
+  let index = records.findIndex((record) => record.key === key);
+  // 会话键已变化（如跳转过）时按时间就近匹配
+  if (index < 0) {
+    index = records.findIndex((record) => Math.abs(Number(record.start) - startSec) < 0.75);
+  }
+  if (index < 0) return;
+  records[index] = { ...records[index], text, revised: true };
 }
 
 function formatTime(sec) {
@@ -1260,6 +1278,7 @@ function removeOverlappingAsrLines(startSec, endSec, id) {
   if (!isAsrMode(currentMode) || !rtList) return;
   const currentPrefix = `seg-${subtitleSessionKey}-`;
   for (const line of Array.from(rtList.children)) {
+    if (line.classList.contains("revised")) continue;
     const existingId = line.dataset.seg || "";
     if (!existingId || existingId === id || existingId.startsWith(currentPrefix)) continue;
     const existingStart = Number(line.dataset.start);
@@ -1284,7 +1303,32 @@ function renderSubtitle(j) {
     ? Number(j.end || j.start || 0)
     : offset + Number(j.end || j.start || 0);
   const id = `seg-${subtitleSessionKey}-${j.segmentId}`;
+  const isRevision = j.type === "subtitle.revise";
+  if (!isRevision) {
+    const hasRevision = [...rtList.querySelectorAll(".rt-line.revised")].some((candidate) => {
+      const start = Number(candidate.dataset.start);
+      const end = Number(candidate.dataset.end);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+      const overlap = Math.min(end, incomingEnd) - Math.max(start, incomingStart);
+      return overlap >= -0.25 && Math.abs(start - incomingStart) <= 1.5;
+    });
+    if (hasRevision) return;
+  }
   let line = rtList.querySelector('[data-seg="' + id + '"]');
+  if (!line && isRevision) {
+    const candidates = [...rtList.querySelectorAll(".rt-line")]
+      .filter((candidate) => {
+        const start = Number(candidate.dataset.start);
+        const end = Number(candidate.dataset.end);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) return false;
+        const overlap = Math.min(end, incomingEnd) - Math.max(start, incomingStart);
+        return overlap >= -0.25 && Math.abs(start - incomingStart) <= 1.5;
+      })
+      .sort((a, b) => Math.abs(Number(a.dataset.start) - incomingStart)
+        - Math.abs(Number(b.dataset.start) - incomingStart));
+    line = candidates[0] || null;
+    if (line) line.dataset.seg = id;
+  }
   if (!line && !j.replay) removeOverlappingAsrLines(incomingStart, incomingEnd, id);
   const existed = Boolean(line); // #region debug-point render-replace（配合下方埋点）
   if (!line) {
@@ -1339,13 +1383,14 @@ function renderSubtitle(j) {
   line.dataset.end = String(j.absoluteTime
     ? Number(j.end || j.start || 0)
     : Number(line.dataset.offset) + Number(j.end || j.start || 0));
-  const isRevision = j.type === "subtitle.revise";
   const isFinal = j.type === "subtitle.final" || isRevision;
   line.className = "rt-line " + (isFinal ? "final" : "partial") + (isRevision ? " revised" : "");
   // partial 阶段 ASR 可能回修正起始时间，同步更新
   const timeEl = line.querySelector(".rt-time");
   if (timeEl.textContent !== formatTime(startSec)) timeEl.textContent = formatTime(startSec);
-  const prefix = isRevision ? "↻ " : (isFinal ? "✓ " : "… ");
+  // 未定稿 "…"；第一遍实时结果（尚未修正）"↻"；修正后（或回放已修正的记录）才是 "✓"
+  const isCorrected = isRevision || Boolean(j.revised);
+  const prefix = isCorrected ? "✓ " : (isFinal ? "↻ " : "… ");
   const fullText = j.text || "";
   const textEl = line.querySelector(".rt-text");
   if (isFinal) {
@@ -1384,6 +1429,7 @@ function renderSubtitle(j) {
   } else {
     textEl.textContent = prefix + fullText;
   }
+  if (isRevision && !j.replay) updateTranscriptRecordText(j, startSec);
   if (isFinal && !j.replay) appendTranscriptRecord(j, startSec, Number(line.dataset.end));
   // 修正结果可能来自较早的字幕段，不能抢走实时字幕的滚动位置；
   // 只有实时 partial/final 才标记 latest 并自动滚动。
@@ -1825,10 +1871,18 @@ function loadTranscriptWindowAt(currentTime, options = {}) {
   const continuationFrom = Number.isInteger(options.continuationFrom)
     ? Math.max(0, options.continuationFrom)
     : 0;
+  // 跳转点只有落在某条已完成字幕的时间区间内（±0.5s 容差）才算“已识别”。
+  // 不能兜底到“之后结束的记录”：否则跳到识别起点之前/字幕空档时，
+  // 会进入回放却无字幕可显示，同时暂停识别，表现为跳转后不出字幕。
+  const GAP_TOLERANCE = 0.5;
   let anchor = records.findIndex((record, index) => index >= continuationFrom
-    && record.start <= currentTime && currentTime <= record.end);
-  if (anchor < 0) anchor = records.findIndex((record, index) => index >= continuationFrom && record.end >= currentTime);
+    && record.start - GAP_TOLERANCE <= currentTime && currentTime <= record.end + GAP_TOLERANCE);
+  // 续播下一组窗口时才取“上一组之后最先结束”的记录
+  if (anchor < 0 && Number.isInteger(options.continuationFrom)) {
+    anchor = records.findIndex((record, index) => index >= continuationFrom && record.end >= currentTime);
+  }
   if (anchor < 0) {
+    // 续播窗口已无更多记录：播放到末尾后重新识别
     if (Number.isInteger(options.continuationFrom)) {
       state.replayHasMore = false;
       state.replayBoundary = records[records.length - 1]?.end ?? currentTime;
@@ -1838,8 +1892,26 @@ function loadTranscriptWindowAt(currentTime, options = {}) {
       tickReplaySubtitles(currentTime);
       return;
     }
-    setStatus(`内存字幕中没有 ${formatTime(currentTime)} 之后的已完成内容，重新识别`);
-    restartRecognitionFromCurrentTime("内存字幕没有覆盖当前时间");
+    // 跳转点没有已识别字幕：以该点为起点重新识别。
+    // 跳回更早的位置时，已有记录都在跳转点之后、会被重新识别，全部清空（内存 + 界面）。
+    if (records.some((record) => record.start > currentTime + GAP_TOLERANCE)) {
+      dbg("restart-before-recognized", {
+        currentTime: Number(currentTime.toFixed(3)),
+        clearedRecords: records.length,
+        clearedLines: rtList?.children.length ?? 0,
+      });
+      rotateTranscriptSession("restart-before-recognized");
+      clearAllSubtitles();
+    } else if (rtList) {
+      // 跳到更晚的位置：保留之前的记录，只清掉时间上位于跳转点之后的旧行
+      for (const line of Array.from(rtList.children)) {
+        const start = Number(line.dataset.start);
+        if (Number.isFinite(start) && start > currentTime + GAP_TOLERANCE) line.remove();
+      }
+    }
+    const cleared = state.discarded ? "，已清空之前的记录" : "";
+    setStatus(`${formatTime(currentTime)} 没有已识别字幕，从该点开始识别${cleared}`);
+    restartRecognitionFromCurrentTime("跳转点没有已识别字幕");
     return;
   }
   const windowStart = Math.max(0, anchor - 39);
@@ -2244,13 +2316,19 @@ function onLocalAsrPortMessage(data) {
   if (!data || !data.event) return;
   const ev = data.event;
   if (ev.type === "subtitle.partial" || ev.type === "subtitle.final" || ev.type === "subtitle.revise") {
-    if (!waitingForSessionRestart) renderSubtitle(ev.text ? { ...ev, text: ev.text.toLowerCase() } : ev);
+    // The bundled 20M Zipformer is normalized to lowercase. Keep correction
+    // text as returned by the selected backend so Moonshine can restore case
+    // and punctuation while replacing the local line.
+    const text = ev.text && ev.type !== "subtitle.revise" ? ev.text.toLowerCase() : ev.text;
+    if (!waitingForSessionRestart) renderSubtitle(text ? { ...ev, text } : ev);
   } else if (ev.type === "session.ready") {
     // #region debug-point direct-ready
     dbg("direct-ready", { waitingRestart: waitingForSessionRestart, restartBuffered: restartBuffer.length, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)) });
     // #endregion
     setStatus(`内置 ASR 运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
     if (recording && waitingForSessionRestart) completeRecognitionRestart();
+  } else if (ev.type === "asr.gap") {
+    setStatus(`内置 ASR：当前 stream 已丢弃 ${(Number(ev.droppedAudioSeconds || 0)).toFixed(1)}s 旧 PCM，继续识别`);
   } else if (ev.type === "asr.state") {
     setStatus(`内置 ASR：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
   } else if (ev.type === "asr.latency") {
@@ -2357,6 +2435,7 @@ async function startCapture(automatic = false) {
       type: "SESSION_START",
       scheme: "A",
       sampleRate: ASR_SAMPLE_RATE,
+      correction: currentMode === "ws",
       // A manual start is an explicit takeover request. Automatic recovery
       // must not steal another tab's active ASR connection.
       // 仅手动点击字幕刷新时强制接管。页面自动恢复继续复用原方案。
@@ -2645,7 +2724,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
   if (msg.type === "SUBTITLE") {
-    if (!waitingForSessionRestart) renderSubtitle(msg.line && msg.line.text ? { ...msg.line, text: msg.line.text.toLowerCase() } : msg.line);
+    // Moonshine lines arrive with real case and punctuation; worker output is
+    // uppercase-only, hence lowercased.
+    const line = msg.line && msg.line.source === "moonshine"
+      ? msg.line
+      : (msg.line && msg.line.text ? { ...msg.line, text: msg.line.text.toLowerCase() } : msg.line);
+    if (!waitingForSessionRestart) renderSubtitle(line);
   } else if (msg.type === "SUBTITLE_DOC") {
     // 后台代抓网站字幕的回推结果：唤醒对应等待者
     const record = pendingSubtitleFetches.get(msg.url);
@@ -2658,7 +2742,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   } else if (msg.type === "ASR_STATUS") {
     // 状态行只显示用户可感知的会话状态（被占用/被接管/错误/重连/重置/兜底）。
     // worker IP、WS URL、采样率、延迟与修正队列等诊断细节只进后台日志，不再刷面板状态行。
-    if (["busy", "stopped", "error", "reconnecting", "session-reset", "fallback"].includes(msg.state)) {
+    if (["busy", "stopped", "error", "reconnecting", "session-reset", "asr-gap", "fallback"].includes(msg.state)) {
       setStatus(msg.text);
     }
     if (msg.state === "running" && recording && waitingForSessionRestart) {

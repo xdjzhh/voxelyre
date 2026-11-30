@@ -47,5 +47,8 @@
 ## 内置资源
 
 - `local-asr/model` 使用 [Zipformer EN 20M 2023-02-17](https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17/tree/main) 的 INT8 encoder、decoder、joiner 和 `tokens.txt`。worker 使用与该模型匹配的 `zipformer` 配置。WASM 环境优先速度与内存占用，远程 WS 服务使用 ASR_GOLANG 的 70M 模型。三个 ONNX 文件在包内使用简短文件名。模型许可为 Apache-2.0。
+- 远程 WS 模式使用 ASR_GOLANG 的 worker 车道，先输出无标点实时字幕，再输出 `subtitle.revise` 覆盖原字幕；本地模式只使用扩展内置 20M Worker。
+- ASR_GOLANG 配置了 `ASR_CORRECTION_MODEL_DIR` 时，`subtitle.revise` 是 two-pass 的第二遍：服务端按第一遍的 endpoint 定段，整段 PCM 交给离线 Moonshine 重新识别，按同一个 `segmentId` 覆盖第一遍的行（带大小写和标点）。未配置时只加标点，词不变。
+- ASR_GOLANG 的 worker 车道满了会话会落到 Moonshine 车道（`ASR_LANES`），此时直接显示 Moonshine 的流式行（`source:"moonshine"`）。扩展按 `segmentId` 匹配并原地替换，不区分来源。
 - `local-asr/vendor` 包含 [@sherpaw/asr 0.3.0](https://www.npmjs.com/package/@sherpaw/asr/v/0.3.0) 发布的浏览器模块、WASM 和 Apache-2.0 许可证。
 - `local-moonshine/vendor` 和 `local-moonshine/model-files` 为 Moonshine 官方 WASM 运行时和 Small Streaming 英文量化模型的遗留探索（Moonshine 属于远程 WS 方案的服务端 `server.py`，扩展内置侧不再使用）；`local-moonshine-single` 目录保留为遗留探索，多线程 WASM 需要跨源隔离的独立顶层页面，扩展 offscreen 页面无法稳定启动。

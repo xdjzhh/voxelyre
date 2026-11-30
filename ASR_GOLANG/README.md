@@ -124,6 +124,13 @@ python .\tests\real_worker_stream_isolation.py
 - `ASR_AUTO_START_WORKERS`：是否自动启动本机 worker，默认 `1`；设为 `0` 时只连接外部 worker。
 - `ASR_WORKER_BINARY`：worker 可执行文件路径；默认 `workers/cpp/bin/sherpa_worker.exe`。
 - `ASR_MODEL_DIR`：传给自动启动 worker 的模型目录。
+- `ASR_PUNCT_MODEL_DIR`：英文在线标点与大小写模型目录；未加载离线模型时，correction session 的 `subtitle.revise` 只加标点（词不变）。
+- `ASR_LANES`：车道列表，顺序即优先级，默认 `workers`。每个会话在 `session.start` 时绑定第一条有余量的车道，直到结束都不跨车道，所以车道之间不会串字幕。全部车道满载时不排队：握手阶段返回 HTTP 503，已连接的会话以 1013 关闭。
+  - `workers`：C++ sherpa-onnx worker 池（`ASR_WORKERS`，池内按 provider 分层）。
+  - 外部模型接入时实现 `cmd/gateway/main.go` 里的 `lane` 接口并在这里登记即可。
+- `ASR_CORRECTION_MODEL_DIR`：two-pass 第二遍的离线模型目录（sherpa-onnx Moonshine，含 `preprocess.onnx`、`encode*.onnx`、`uncached_decode*.onnx`、`cached_decode*.onnx`、`tokens.txt`）。默认空 = 不加载。
+  非空时，`correction:true` 的会话由第一遍按 endpoint 定段，整段 PCM 交给离线模型重新识别，结果按同一个 `segmentId` 发 `subtitle.revise`（`source:"offline"`）覆盖第一遍的行。
+- `ASR_CORRECTION_PROVIDER` / `ASR_CORRECTION_THREADS`：第二遍的设备和线程数；设备留空则跟随 worker 自己的 provider（线程默认 `1`）。离线识别器在进程内由单个后台线程串行调用（CUDA 下并发解码会崩溃）。
 - `ASR_PROVIDER`：worker provider，默认 `cpu`。
 - `ASR_NUM_THREADS`：每个 worker 的 ONNX Runtime 线程数，默认 `2`。
 

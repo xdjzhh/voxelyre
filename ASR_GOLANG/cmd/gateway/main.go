@@ -362,6 +362,104 @@ func (p *workerPool) releaseActive(id string, w *workerClient) {
 	log.Printf("[ASR_UNBIND] session=%s worker=%s active=%d", id, w.addr, active)
 }
 
+// lane 是一路可选的后端。会话在 session.start 时按 lanes 的顺序绑定第一条有余量的车道，
+// 直到结束都不跨车道，所以车道之间不会串字幕。外部模型接入时实现同一接口并登记即可。
+type lane interface {
+	name() string
+	// bind 获取容量并建立数据通路；返回的函数在会话结束时释放容量。
+	bind(s *session) (func(), error)
+	// start 发出本次识别的启动请求。
+	start(s *session, control map[string]any, payload []byte) error
+	// stop 结束本次识别。
+	stop(s *session, reason string)
+	// control 处理浏览器发来的控制消息。
+	control(s *session, typ string, control map[string]any)
+	// audio 转发一帧 PCM。
+	audio(s *session, data []byte, meta audioMeta) error
+	health() []map[string]any
+	// usage 返回车道当前占用的流数与上限；上限 < 0 表示不限。
+	usage() (active int64, max int)
+}
+
+// errQueueFull 表示全部车道的会话数都已达到上限；此时不排队，直接拒绝连接。
+var errQueueFull = errors.New("ASR queue is full")
+
+// lanesUsage 汇总所有车道的占用与上限；任一车道不限流时上限返回 -1。
+func lanesUsage() (active int64, max int64) {
+	for _, ln := range lanes {
+		a, m := ln.usage()
+		active += a
+		if m < 0 {
+			return active, -1
+		}
+		max += int64(m)
+	}
+	return active, max
+}
+
+func (l *workerLane) usage() (active int64, max int) {
+	unlimited := false
+	for _, w := range l.pool.workers {
+		active += w.active.Load()
+		if w.maxStreams <= 0 {
+			unlimited = true
+		} else {
+			max += w.maxStreams
+		}
+	}
+	if unlimited {
+		return active, -1
+	}
+	return active, max
+}
+
+// lanes 是 ASR_LANES 里的全部车道，按优先级排列。
+var lanes []lane
+
+// workerLane 是 C++ worker 池：流式模型，加载了离线模型时还带 two-pass 第二遍。
+type workerLane struct{ pool *workerPool }
+
+func (l *workerLane) name() string { return "workers" }
+
+func (l *workerLane) bind(s *session) (func(), error) {
+	if _, err := l.pool.bind(s.id, s); err != nil {
+		return nil, err
+	}
+	return func() { l.pool.unbind(s.id, s.currentWorker()) }, nil
+}
+
+func (l *workerLane) start(s *session, _ map[string]any, payload []byte) error {
+	w := s.currentWorker()
+	if w == nil {
+		return errors.New("session is not bound to a worker")
+	}
+	return w.send(wire.KindStart, s.id, payload)
+}
+
+func (l *workerLane) stop(s *session, reason string) {
+	if w := s.currentWorker(); w != nil {
+		if err := w.send(wire.KindStop, s.id, []byte(reason)); err != nil {
+			s.releaseWorker(w)
+		}
+	}
+}
+
+func (l *workerLane) control(s *session, typ string, _ map[string]any) {
+	if typ != "session.config" && typ != "audio.config" {
+		return
+	}
+	payload, _ := json.Marshal(map[string]any{"sampleRate": s.sampleRate})
+	if w := s.currentWorker(); w != nil {
+		_ = w.send(wire.KindConfig, s.id, payload)
+	}
+}
+
+func (l *workerLane) audio(s *session, data []byte, meta audioMeta) error {
+	return s.currentWorker().send(wire.KindAudio, s.id, packAudio(meta, data))
+}
+
+func (l *workerLane) health() []map[string]any { return l.pool.health() }
+
 func (p *workerPool) health() []map[string]any {
 	out := make([]map[string]any, 0, len(p.workers))
 	for _, w := range p.workers {
@@ -440,8 +538,12 @@ type session struct {
 	pool   *workerPool
 	worker *workerClient
 
-	sendMu        sync.Mutex
-	workerMu      sync.RWMutex
+	sendMu   sync.Mutex
+	workerMu sync.RWMutex
+	// 当前绑定的车道；releaseLane 为 nil 表示未绑定。lane 的读取都在 laneMu 下进行。
+	laneMu        sync.RWMutex
+	lane          lane
+	releaseLane   func()
 	stateMu       sync.Mutex
 	started       bool
 	ready         bool
@@ -468,12 +570,16 @@ func (s *session) sendJSON(payload map[string]any) error {
 }
 
 func (s *session) closeFromServer(reason string) {
+	s.closeWithCode(websocket.CloseNormalClosure, reason)
+}
+
+func (s *session) closeWithCode(code int, reason string) {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 	deadline := time.Now().Add(2 * time.Second)
 	_ = s.conn.WriteControl(
 		websocket.CloseMessage,
-		websocket.FormatCloseMessage(websocket.CloseNormalClosure, reason),
+		websocket.FormatCloseMessage(code, reason),
 		deadline,
 	)
 }
@@ -496,6 +602,51 @@ func (s *session) releaseWorker(w *workerClient) {
 	s.worker = nil
 	s.workerMu.Unlock()
 	s.pool.releaseActive(s.id, w)
+}
+
+func (s *session) currentLane() lane {
+	s.laneMu.RLock()
+	defer s.laneMu.RUnlock()
+	return s.lane
+}
+
+// bindLane 按优先级绑定第一条有余量的车道。
+func (s *session) bindLane() error {
+	var skipped []string
+	for _, ln := range lanes {
+		release, err := ln.bind(s)
+		if err != nil {
+			skipped = append(skipped, ln.name())
+			if len(lanes) > 1 {
+				log.Printf("[ASR_BIND] session=%s lane=%s unavailable: %v", s.id, ln.name(), err)
+			}
+			continue
+		}
+		s.laneMu.Lock()
+		s.lane, s.releaseLane = ln, release
+		s.laneMu.Unlock()
+		return nil
+	}
+	if len(skipped) > 0 {
+		// 只有全部车道都真正满载才算队列满；后端断连/不可达仍按“不可用”处理，
+		// 保留连接让客户端走重连。
+		if active, capacity := lanesUsage(); capacity >= 0 && active >= capacity {
+			return fmt.Errorf("%w: active=%d capacity=%d (lanes: %s)", errQueueFull, active, capacity, strings.Join(skipped, ", "))
+		}
+		return fmt.Errorf("no ASR lane is available (unavailable: %s)", strings.Join(skipped, ", "))
+	}
+	return errors.New("no ASR lane is configured")
+}
+
+// dropLane 释放当前车道的容量。会话结束时调用。
+func (s *session) dropLane() {
+	s.laneMu.Lock()
+	release := s.releaseLane
+	s.lane, s.releaseLane = nil, nil
+	s.laneMu.Unlock()
+	if release != nil {
+		release()
+	}
 }
 
 func (s *session) sendState(state, detail string) {
@@ -695,8 +846,8 @@ func (s *session) start(control map[string]any) error {
 		return errors.New("this WebSocket already has an active ASR inference; send session.stop before starting another one")
 	}
 	s.stateMu.Unlock()
-	if s.currentWorker() == nil {
-		if _, err := s.pool.bind(s.id, s); err != nil {
+	if s.currentLane() == nil {
+		if err := s.bindLane(); err != nil {
 			return err
 		}
 	}
@@ -707,23 +858,20 @@ func (s *session) start(control map[string]any) error {
 	s.pendingMeta = audioMeta{}
 	s.stateMu.Unlock()
 	s.resetDiagnostics()
+	ln := s.currentLane()
 	if w := s.currentWorker(); w != nil {
-		log.Printf("[ASR_SESSION] start id=%s worker=%s sampleRate=%d", s.id, w.addr, sampleRate)
+		log.Printf("[ASR_SESSION] start id=%s lane=%s worker=%s sampleRate=%d", s.id, ln.name(), w.addr, sampleRate)
+	} else {
+		log.Printf("[ASR_SESSION] start id=%s lane=%s sampleRate=%d", s.id, ln.name(), sampleRate)
 	}
 	payload, _ := json.Marshal(map[string]any{
 		"sampleRate": sampleRate,
 		"model":      stringValue(control["model"], os.Getenv("ASR_MODEL")),
+		"correction": boolValue(control["correction"], false),
 	})
 	s.sendState("starting", fmt.Sprintf("inputSampleRate=%d", sampleRate))
-	w := s.currentWorker()
-	if w == nil {
-		return errors.New("session is not bound to a worker")
-	}
-	if err := w.send(wire.KindStart, s.id, payload); err != nil {
-		s.pool.unbind(s.id, w)
-		s.workerMu.Lock()
-		s.worker = nil
-		s.workerMu.Unlock()
+	if err := ln.start(s, control, payload); err != nil {
+		s.dropLane()
 		s.stateMu.Lock()
 		s.started = false
 		s.ready = false
@@ -736,16 +884,13 @@ func (s *session) start(control map[string]any) error {
 func (s *session) stop(reason string) {
 	s.stateMu.Lock()
 	started := s.started
-	w := s.currentWorker()
 	s.started = false
 	s.ready = false
 	s.stateMu.Unlock()
 	if started {
 		s.logSummary(reason)
-	}
-	if started && w != nil {
-		if err := w.send(wire.KindStop, s.id, []byte(reason)); err != nil {
-			s.releaseWorker(w)
+		if ln := s.currentLane(); ln != nil {
+			ln.stop(s, reason)
 		}
 	}
 }
@@ -755,7 +900,7 @@ func (s *session) run() {
 	defer func() {
 		close(done)
 		s.stop("disconnect")
-		s.pool.unbind(s.id, s.currentWorker())
+		s.dropLane()
 		s.stateMu.Lock()
 		s.closed = true
 		s.stateMu.Unlock()
@@ -790,7 +935,9 @@ func (s *session) run() {
 				_ = s.sendJSON(map[string]any{"type": "error", "error": "invalid JSON control message"})
 				continue
 			}
-			s.handleControl(control)
+			if s.handleControl(control) {
+				return
+			}
 			continue
 		}
 		if messageType != websocket.BinaryMessage {
@@ -800,11 +947,27 @@ func (s *session) run() {
 	}
 }
 
-func (s *session) handleControl(control map[string]any) {
+// handleControl 返回 true 表示服务端已主动关闭连接，读循环应立即退出。
+func (s *session) handleControl(control map[string]any) bool {
 	typ := stringValue(control["type"], "")
 	switch typ {
 	case "session.start":
 		if err := s.start(control); err != nil {
+			if errors.Is(err, errQueueFull) {
+				// 并发已满：不排队，告知原因后以 1013 (Try Again Later) 关闭连接。
+				active, capacity := lanesUsage()
+				log.Printf("[ASR_REJECT] session=%s queue full active=%d capacity=%d", s.id, active, capacity)
+				_ = s.sendJSON(map[string]any{
+					"type":     "error",
+					"code":     "queue_full",
+					"error":    err.Error(),
+					"active":   active,
+					"capacity": capacity,
+				})
+				s.sendState("error", err.Error())
+				s.closeWithCode(websocket.CloseTryAgainLater, errQueueFull.Error())
+				return true
+			}
 			s.sendState("error", err.Error())
 			_ = s.sendJSON(map[string]any{"type": "error", "error": err.Error()})
 		}
@@ -812,15 +975,13 @@ func (s *session) handleControl(control map[string]any) {
 		rate := intValue(control["sampleRate"], targetSampleRate)
 		if rate < 8000 || rate > 192000 {
 			_ = s.sendJSON(map[string]any{"type": "error", "error": "unsupported input sample rate"})
-			return
+			return false
 		}
 		s.stateMu.Lock()
 		s.sampleRate = rate
 		s.stateMu.Unlock()
-		w := s.currentWorker()
-		payload, _ := json.Marshal(map[string]any{"sampleRate": rate})
-		if w != nil {
-			_ = w.send(wire.KindConfig, s.id, payload)
+		if ln := s.currentLane(); ln != nil {
+			ln.control(s, typ, control)
 		}
 		_ = s.sendJSON(map[string]any{"type": "session.configured", "inputSampleRate": rate, "sampleRate": targetSampleRate})
 	case "audio.meta":
@@ -832,6 +993,9 @@ func (s *session) handleControl(control map[string]any) {
 			valid:         true,
 		}
 		s.stateMu.Unlock()
+		if ln := s.currentLane(); ln != nil {
+			ln.control(s, typ, control)
+		}
 	case "session.stop":
 		s.stop(stringValue(control["reason"], "client"))
 		s.sendState("stopping", "client requested stop")
@@ -840,6 +1004,7 @@ func (s *session) handleControl(control map[string]any) {
 	case "client.log":
 		log.Printf("[EXTENSION] %s", stringValue(control["message"], ""))
 	}
+	return false
 }
 
 func (s *session) handleAudio(data []byte) {
@@ -857,16 +1022,20 @@ func (s *session) handleAudio(data []byte) {
 	meta := s.pendingMeta
 	s.pendingMeta = audioMeta{}
 	s.stateMu.Unlock()
-	w := s.currentWorker()
-	if !started || !ready || w == nil {
+	ln := s.currentLane()
+	if !started || !ready || ln == nil {
 		return
 	}
-	if err := w.send(wire.KindAudio, s.id, packAudio(meta, data)); err != nil {
+	if err := ln.audio(s, data, meta); err != nil {
 		_ = s.sendJSON(map[string]any{"type": "error", "error": err.Error()})
 		return
 	}
 	if audioLogEnabled || timingLogEnabled {
-		s.noteAudio(w.addr, data, rate, meta.captureWallMs)
+		target := ln.name()
+		if w := s.currentWorker(); w != nil {
+			target = w.addr
+		}
+		s.noteAudio(target, data, rate, meta.captureWallMs)
 	}
 }
 
@@ -878,6 +1047,19 @@ func intValue(value any, fallback int) int {
 		return v
 	case string:
 		if parsed, err := strconv.Atoi(v); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+func boolValue(value any, fallback bool) bool {
+	switch v := value.(type) {
+	case bool:
+		return v
+	case string:
+		parsed, err := strconv.ParseBool(v)
+		if err == nil {
 			return parsed
 		}
 	}
@@ -922,13 +1104,36 @@ func main() {
 	supervisor := startWorkerProcesses(workerSpecs)
 	pool := newWorkerPool(workerSpecs)
 	pool.start()
+	// 车道按 ASR_LANES 的顺序提供容量：前面的车道满了才落到后面的。
+	laneNames := make([]string, 0, 2)
+	for _, name := range splitCSV(getenv("ASR_LANES", "workers")) {
+		switch strings.ToLower(name) {
+		case "workers":
+			lanes = append(lanes, &workerLane{pool: pool})
+		default:
+			log.Fatalf("[ASR_CONFIG] unknown ASR_LANES entry %q", name)
+		}
+		laneNames = append(laneNames, lanes[len(lanes)-1].name())
+	}
+	if len(lanes) == 0 {
+		log.Fatalf("[ASR_CONFIG] no ASR lane is configured")
+	}
 
 	mux := http.NewServeMux()
+	_, configuredCapacity := lanesUsage()
+	log.Printf("[ASR_GOLANG] lanes=%s capacity=%d", strings.Join(laneNames, ","), configuredCapacity)
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		laneHealth := make([]map[string]any, 0, len(lanes))
+		for _, ln := range lanes {
+			laneHealth = append(laneHealth, map[string]any{"name": ln.name(), "backends": ln.health()})
+		}
+		active, capacity := lanesUsage()
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"ok":             true,
 			"activeSessions": pool.activeSessions(),
-			"workers":        pool.health(),
+			"activeStreams":  active,
+			"capacity":       capacity,
+			"lanes":          laneHealth,
 		})
 	})
 	mux.HandleFunc("/asr/stop", func(w http.ResponseWriter, r *http.Request) {
@@ -941,6 +1146,20 @@ func main() {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "stopped": stopped})
 	})
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		// 握手阶段就满载：直接以 503 拒绝，不建立 WebSocket，也不排队。
+		if active, capacity := lanesUsage(); capacity >= 0 && active >= capacity {
+			log.Printf("[ASR_REJECT] handshake queue full active=%d capacity=%d remote=%s", active, capacity, r.RemoteAddr)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "5")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":    errQueueFull.Error(),
+				"code":     "queue_full",
+				"active":   active,
+				"capacity": capacity,
+			})
+			return
+		}
 		conn, err := upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -955,7 +1174,7 @@ func main() {
 	for _, spec := range workerSpecs {
 		workerAddrs = append(workerAddrs, spec.Address+"("+spec.Provider+")")
 	}
-	log.Printf("[ASR_GOLANG] listen=%s workers=%s", listen, strings.Join(workerAddrs, ","))
+	log.Printf("[ASR_GOLANG] listen=%s lanes=%s workers=%s", listen, strings.Join(laneNames, ","), strings.Join(workerAddrs, ","))
 	serverErr := make(chan error, 1)
 	go func() {
 		serverErr <- server.ListenAndServe()
@@ -1074,7 +1293,7 @@ type yamlConfig struct {
 		Addr string `yaml:"addr"`
 	} `yaml:"gateway"`
 	Workers struct {
-		Addresses  []string         `yaml:"addresses"`
+		Addresses  []string          `yaml:"addresses"`
 		Entries    []yamlWorkerEntry `yaml:"entries"`
 		AutoStart  *bool             `yaml:"auto_start"`
 		Binary     string            `yaml:"binary"`

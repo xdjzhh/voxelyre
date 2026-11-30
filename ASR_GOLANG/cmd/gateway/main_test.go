@@ -1,6 +1,52 @@
 package main
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
+
+func TestLanesUsageAndQueueFullClassification(t *testing.T) {
+	previous := lanes
+	t.Cleanup(func() { lanes = previous })
+
+	pool := newWorkerPool([]workerSpec{
+		{Address: "gpu-1", Provider: "cuda", MaxStreams: 8},
+		{Address: "gpu-2", Provider: "cuda", MaxStreams: 8},
+	})
+	lanes = []lane{&workerLane{pool: pool}}
+
+	// 容量 = 2 个 worker × 8 路
+	if active, capacity := lanesUsage(); active != 0 || capacity != 16 {
+		t.Fatalf("empty usage = %d/%d, want 0/16", active, capacity)
+	}
+
+	s := &session{id: "s-full", pool: pool}
+	// 后端全部断连但没有占用：不能误判为队列满
+	if err := s.bindLane(); err == nil || errors.Is(err, errQueueFull) {
+		t.Fatalf("idle system classified as queue full: %v", err)
+	}
+
+	// 已占用 15/16：还有余量，即使 worker 连不上也只是不可用，不是队列满
+	pool.workers[0].active.Store(8)
+	pool.workers[1].active.Store(7)
+	if err := s.bindLane(); err == nil || errors.Is(err, errQueueFull) {
+		t.Fatalf("system with free capacity classified as queue full: %v", err)
+	}
+
+	pool.workers[1].active.Store(8)
+	if active, capacity := lanesUsage(); active != 16 || capacity != 16 {
+		t.Fatalf("saturated usage = %d/%d, want 16/16", active, capacity)
+	}
+	if err := s.bindLane(); !errors.Is(err, errQueueFull) {
+		t.Fatalf("saturated system not classified as queue full: %v", err)
+	}
+
+	// 任一 worker 不限流时，整体视为不限流
+	pool.workers[1].maxStreams = 0
+	if _, capacity := lanesUsage(); capacity != -1 {
+		t.Fatalf("capacity with unlimited worker = %d, want -1", capacity)
+	}
+}
 
 func TestWorkerPoolPriorityScheduling(t *testing.T) {
 	// 顺序即优先级：worker-1 容量 2，worker-2 容量 1。

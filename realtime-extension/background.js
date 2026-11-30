@@ -238,7 +238,6 @@ let intentionalClose = false;
 let wsIsLocal = false; // 当前 ASR 连接是否为内置本地模式（用于切换方案时校验复用）
 let reconnectTimer = null;
 let reconnectAttempts = 0;
-let pcmQueue = [];
 let pcmReady = false;
 let pcmSampleRate = null;
 
@@ -480,20 +479,6 @@ function b64ToBuf(base64) {
   return bytes.buffer;
 }
 
-function flushPcmQueue() {
-  if (!pcmReady || !ws || ws.readyState !== WebSocket.OPEN) return;
-  const queued = pcmQueue;
-  pcmQueue = [];
-  for (const { buffer, meta, sampleRate } of queued) {
-    if (sampleRate !== pcmSampleRate) {
-      wsSendJson({ type: "session.config", sampleRate });
-      pcmSampleRate = sampleRate;
-    }
-    if (meta) wsSendJson(meta);
-    ws.send(buffer);
-  }
-}
-
 function rejectWsReady(error) {
   if (wsReadyReject) wsReadyReject(error);
   wsReadyPromise = null;
@@ -543,7 +528,9 @@ async function ensureWS(config = sessionConfig) {
 
   setAsrState("connecting");
   const { asrMode } = await config.settings;
-  const local = asrMode === "local";
+  // Local mode with correction still uses the remote WebSocket: the server's
+  // two-pass revise lines replace the local 20M lines.
+  const local = asrMode === "local" && config.correction !== true;
   wsIsLocal = local;
   wsUrl = local ? "内置 Zipformer EN INT8" : await getAsrUrl();
   if (local) await ensureOffscreen();
@@ -574,6 +561,7 @@ async function ensureWS(config = sessionConfig) {
       language: "en",
       encoding: "pcm_s16le",
       sampleRate: config.sampleRate,
+      correction: config.correction === true,
     });
   };
 
@@ -605,7 +593,6 @@ async function ensureWS(config = sessionConfig) {
         });
       }
       resolveWsReady();
-      flushPcmQueue();
       return;
     }
     if (message.type === "asr.state") {
@@ -635,6 +622,13 @@ async function ensureWS(config = sessionConfig) {
       broadcast({ type: "ASR_STATUS", state: "latency", text });
       return;
     }
+    if (message.type === "asr.gap") {
+      const dropped = Number(message.droppedAudioSeconds || 0);
+      const text = `ASR 当前 stream 已丢弃 ${(dropped || 0).toFixed(1)}s 落后 PCM，并已在服务端重置该 stream`;
+      addLog(text);
+      broadcast({ type: "ASR_STATUS", state: "asr-gap", text });
+      return;
+    }
     if (message.type === "asr.correction") {
       const text = `修正队列：${message.event || "event"} · 丢弃 ${message.dropped || 0} · 保留 ${message.kept || 0} · 延迟 ${Number(message.lagMs || 0).toFixed(0)}ms`;
       addLog(text);
@@ -647,7 +641,7 @@ async function ensureWS(config = sessionConfig) {
       }
       broadcast({ type: "SUBTITLE", line: message });
       if (message.text && message.segmentId !== undefined) {
-        const tag = message.type === "subtitle.revise" ? "↻ " : (message.type === "subtitle.final" ? "✓ " : "… ");
+        const tag = message.type === "subtitle.revise" ? "✓ " : (message.type === "subtitle.final" ? "↻ " : "… ");
         asrMap[message.segmentId] = tag + message.text;
         asrTexts = Object.values(asrMap);
         if (asrTexts.length > 120) {
@@ -680,7 +674,6 @@ async function ensureWS(config = sessionConfig) {
     intentionalClose = false;
     if (wsReadyReject) rejectWsReady(new Error(`ASR WebSocket 已关闭 (${event.code})`));
     // 新 WebSocket 会话的时间轴从当前首帧重新建立，不能把旧会话的音频块补发过去。
-    pcmQueue = [];
     if (wasIntentional || !activeScheme) {
       setAsrState(activeScheme ? "connecting" : "idle");
     } else {
@@ -695,12 +688,11 @@ async function ensureWS(config = sessionConfig) {
 async function stopAsrSession(reason = "stop") {
   clearPortGrace(); // 显式停止时取消未决的宽限期计时
   pendingRestartReset = false;
-  addLog(`ASR 会话停止 reason=${reason} ws=${ws ? ws.readyState : "none"} queue=${pcmQueue.length}`);
+  addLog(`ASR 会话停止 reason=${reason} ws=${ws ? ws.readyState : "none"}`);
   if (reconnectTimer) {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  pcmQueue = [];
   if (ws) {
     if (ws.readyState === WebSocket.OPEN) {
       if (reason === "restart" || ws instanceof LocalAsrTransport) {
@@ -741,6 +733,7 @@ function restartAsrSession() {
         language: "en",
         encoding: "pcm_s16le",
         sampleRate: sessionConfig.sampleRate,
+        correction: sessionConfig.correction === true,
       });
       return;
     }
@@ -844,11 +837,16 @@ async function handlePortMessage(port, scheme, message) {
       activePort = port;
       activeTabId = port.sender?.tab?.id ?? (scheme === "B" ? bTargetTabId : null);
       const sampleRate = Number(message.sampleRate) || 16000;
-      sessionConfig = { scheme, sampleRate, tabId: activeTabId, settings: chrome.storage.local.get("asrMode") };
+      sessionConfig = {
+        scheme,
+        sampleRate,
+        tabId: activeTabId,
+        correction: message.correction === true,
+        settings: chrome.storage.local.get("asrMode"),
+      };
       stats[scheme] = { chunks: 0, bytes: 0 };
       asrMap = {};
       asrTexts = [];
-      pcmQueue = [];
       try {
         await ensureWS(sessionConfig);
         addLog(`${scheme} 会话开启，输入采样率 ${sampleRate}Hz`);
@@ -862,6 +860,7 @@ async function handlePortMessage(port, scheme, message) {
 
   if (message.type === "pcm") {
     if (activePort !== port || activeScheme !== scheme || !sessionConfig) return;
+    if (!pcmReady || !ws || ws.readyState !== WebSocket.OPEN) return;
     const reportedRate = Number(message.sampleRate);
     if (reportedRate >= 8000 && reportedRate <= 192000 && reportedRate !== sessionConfig.sampleRate) {
       sessionConfig.sampleRate = reportedRate;
@@ -877,9 +876,14 @@ async function handlePortMessage(port, scheme, message) {
       captureWallMs: Number(message.captureWallMs),
       sampleRate: Number(message.sampleRate),
     } : null;
-    pcmQueue.push({ buffer, meta, sampleRate: sessionConfig.sampleRate });
-    flushPcmQueue();
-    if (pcmQueue.length) {
+    if (sessionConfig.sampleRate !== pcmSampleRate) {
+      wsSendJson({ type: "session.config", sampleRate: sessionConfig.sampleRate });
+      pcmSampleRate = sessionConfig.sampleRate;
+    }
+    if (meta) wsSendJson(meta);
+    ws.send(buffer);
+    /* Legacy reconnect trigger removed with browser-side PCM queue.
+    if (false) {
       if (asrState !== "connecting" && (!ws || ws.readyState === WebSocket.CLOSED)) {
         ensureWS(sessionConfig).catch((error) => {
           addLog(`ASR 重连触发失败: ${error.message || error}`);
@@ -887,6 +891,7 @@ async function handlePortMessage(port, scheme, message) {
         });
       }
     }
+    */
     return;
   }
 
