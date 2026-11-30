@@ -846,7 +846,9 @@ func (s *session) start(control map[string]any) error {
 		return errors.New("this WebSocket already has an active ASR inference; send session.stop before starting another one")
 	}
 	s.stateMu.Unlock()
-	if s.currentLane() == nil {
+	// 同一连接上 session.stop 之后会复用：worker 报告 stopped 时容量已归还，
+	// 这里必须重新绑定，否则无法再次启动。
+	if s.currentLane() == nil || s.currentWorker() == nil {
 		if err := s.bindLane(); err != nil {
 			return err
 		}

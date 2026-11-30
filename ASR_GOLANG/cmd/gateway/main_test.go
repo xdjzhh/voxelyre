@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -45,6 +46,22 @@ func TestLanesUsageAndQueueFullClassification(t *testing.T) {
 	pool.workers[1].maxStreams = 0
 	if _, capacity := lanesUsage(); capacity != -1 {
 		t.Fatalf("capacity with unlimited worker = %d, want -1", capacity)
+	}
+}
+
+// 同一连接上 session.stop 之后再次 session.start 必须重新绑定 worker。
+// stop 之后的状态是“车道仍在、worker 已释放”，不能因此报“未绑定 worker”。
+func TestStartAfterWorkerReleaseRebinds(t *testing.T) {
+	pool := newWorkerPool([]workerSpec{{Address: "w1", Provider: "cuda", MaxStreams: 8}})
+	lanes = []lane{&workerLane{pool: pool}}
+	s := &session{id: "s-restart", pool: pool}
+	if err := s.bindLane(); err == nil || errors.Is(err, errQueueFull) {
+		t.Fatalf("precondition: disconnected worker must not bind: %v", err)
+	}
+	s.lane = lanes[0] // 已绑定过车道，worker 已释放
+	err := s.start(map[string]any{"sampleRate": 16000})
+	if err == nil || strings.Contains(err.Error(), "not bound") {
+		t.Fatalf("restart on the same connection did not rebind: %v", err)
 	}
 }
 
