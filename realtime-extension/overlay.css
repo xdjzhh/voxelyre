@@ -167,9 +167,11 @@
   border-bottom: 1px solid rgba(214,231,248,.94);
   font-size: 13px;
 }
-.rt-word-fav { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; color: #53677f; border: 1px solid #d9e8f8; border-radius: 9px; background: rgba(255,255,255,.74); cursor: pointer; transition: color .15s ease, background .15s ease, border-color .15s ease; }
-.rt-word-fav:hover { color: #4f86c4; background: #edf6ff; }
-.rt-word-fav svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linejoin: round; stroke-width: 1.6; }
+.rt-word-explain-actions { position: relative; display: flex; align-items: center; gap: 6px; }
+.rt-word-copy-status { position: absolute; top: 50%; right: 100%; margin-right: 8px; color: #4f86c4; font-size: 12px; white-space: nowrap; transform: translateY(-50%); }
+.rt-word-fav, .rt-word-copy { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; color: #53677f; border: 1px solid #d9e8f8; border-radius: 9px; background: rgba(255,255,255,.74); cursor: pointer; transition: color .15s ease, background .15s ease, border-color .15s ease; }
+.rt-word-fav:hover, .rt-word-copy:hover { color: #4f86c4; background: #edf6ff; }
+.rt-word-fav svg, .rt-word-copy svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-linejoin: round; stroke-width: 1.6; }
 .rt-word-fav.active { color: #a97d00; border-color: #f0cf4d; background: #fff9db; }
 .rt-word-fav.active svg { fill: currentColor; }
 .rt-word-explain-body { min-height: 92px; padding: 12px; }

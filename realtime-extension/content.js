@@ -769,9 +769,15 @@ function showWordExplainPanel(words) {
     wordExplainPanel.innerHTML = `
       <div class="rt-word-explain-header">
         <strong>翻译与解释</strong>
-        <button type="button" class="rt-word-fav" aria-pressed="false" aria-label="收藏" title="收藏">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.6l6.1-.8z"/></svg>
-        </button>
+        <div class="rt-word-explain-actions">
+          <span class="rt-word-copy-status" aria-live="polite"></span>
+          <button type="button" class="rt-word-copy" aria-label="复制选中内容" title="复制选中内容">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h9"/></svg>
+          </button>
+          <button type="button" class="rt-word-fav" aria-pressed="false" aria-label="收藏" title="收藏">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.6l6.1-.8z"/></svg>
+          </button>
+        </div>
       </div>
       <div class="rt-word-explain-body" aria-live="polite"></div>
     `;
@@ -779,11 +785,36 @@ function showWordExplainPanel(words) {
       event.stopPropagation();
       setWordFavorite(!wordExplainPanel.querySelector(".rt-word-fav").classList.contains("active"));
     });
+    setupWordCopy(wordExplainPanel);
     document.body.appendChild(wordExplainPanel);
   }
   wordExplainAnchor = anchor;
   wordExplainPanel.hidden = false;
   positionWordExplainPanel();
+}
+
+// 复制按钮：把在卡片里拖动选中的文字写入剪贴板，结果提示在按钮左侧短暂显示
+function setupWordCopy(panel) {
+  const status = panel.querySelector(".rt-word-copy-status");
+  let statusTimer;
+  const flashStatus = (text) => {
+    status.textContent = text;
+    clearTimeout(statusTimer);
+    statusTimer = setTimeout(() => { status.textContent = ""; }, 1500);
+  };
+  panel.querySelector(".rt-word-copy").addEventListener("click", async (event) => {
+    event.stopPropagation();
+    const selection = window.getSelection();
+    const inPanel = (node) => Boolean(node) && panel.contains(node);
+    const text = inPanel(selection?.anchorNode) && inPanel(selection?.focusNode) ? selection.toString().trim() : "";
+    if (!text) return flashStatus("请先选中文字");
+    try {
+      await navigator.clipboard.writeText(text);
+      flashStatus("已复制");
+    } catch (_error) {
+      flashStatus("复制失败");
+    }
+  });
 }
 
 // 收藏按钮目前只切换星标状态，真正保存与收藏列表后续再做（入口放在悬浮球菜单）
@@ -1297,13 +1328,19 @@ function stopWordAudio() {
   wordAudio = null;
 }
 
+const WEB_SPEECH_LANGS = { Chinese: "zh-CN", Japanese: "ja-JP", Korean: "ko-KR", English: "en-US" };
+
 function speakWithWebSpeech(text, button) {
   if (!window.speechSynthesis) {
     button?.classList.remove("speaking");
     return;
   }
   const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "en-US";
+  utterance.lang = WEB_SPEECH_LANGS[detectSourceLanguage(text)];
+  // 优先用本机语音（Windows 自带，如 Microsoft Zira）；不指定时浏览器可能选联网语音，网络不通就没声音
+  const localVoice = window.speechSynthesis.getVoices()
+    .find((voice) => voice.localService && voice.lang.toLowerCase().startsWith(utterance.lang.split("-")[0]));
+  if (localVoice) utterance.voice = localVoice;
   utterance.addEventListener("end", () => button?.classList.remove("speaking"));
   utterance.addEventListener("error", () => button?.classList.remove("speaking"));
   window.speechSynthesis.speak(utterance);
@@ -1314,7 +1351,7 @@ async function playPronunciation(text, button) {
   button.classList.add("speaking");
   let audio = null;
   try {
-    const res = await chrome.runtime.sendMessage({ type: "FETCH_PRONUNCIATION", text });
+    const res = await chrome.runtime.sendMessage({ type: "FETCH_PRONUNCIATION", text, lang: detectSourceLanguage(text) });
     if (!res?.ok) throw new Error(res?.error || "后台无响应");
     const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
     audio = new Audio(URL.createObjectURL(new Blob([bytes], { type: res.mime || "audio/mpeg" })));

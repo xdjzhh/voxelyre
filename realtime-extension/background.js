@@ -1046,7 +1046,10 @@ function stripHtml(value) {
 // 有道 jsonapi：单词和短语都支持。只有带 ec.word（权威词典条目）才算命中。
 function parseYoudao(root, q) {
   const word = root?.ec?.word;
-  if (!word || typeof word !== "object") return null;
+  // 查不到的长句/片段，有道会返回一个随机的无关条目（return-phrase 是对象或缺失）。
+  // 只有 return-phrase 是字符串且与查询一致（忽略大小写）才是真正的词条命中。
+  const phrase = word?.["return-phrase"];
+  if (typeof phrase !== "string" || phrase.toLowerCase() !== q.toLowerCase()) return null;
   const translations = [];
   const examples = [];
   const seen = new Set();
@@ -1147,20 +1150,35 @@ async function queryDictionary(text, to) {
   }
 }
 
-// 单词读音：经有道 dictvoice 取回 MP3（type=2 美音），以 base64 返回给 content 播放。
-async function fetchPronunciation(text) {
+// 读音：优先有道 dictvoice（type=2 美音），但只有词典收录的单词和短语才有音频；
+// 其余短语/句子有道返回 500，改用百度翻译的朗读接口。取回 MP3 以 base64 返回给 content 播放。
+const BAIDU_TTS = "https://fanyi.baidu.com/gettts";
+const BAIDU_TTS_LANGS = { Chinese: "zh", Japanese: "jp", Korean: "kor", English: "en" };
+
+async function fetchPronunciation(text, lang) {
   const q = text.trim();
   if (!q) return { ok: false, error: "empty text" };
-  const res = await fetch(`${DICTVOICE_URL}?audio=${encodeURIComponent(q)}&type=2`, {
-    signal: AbortSignal.timeout(5000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  let binary = "";
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const urls = [
+    `${DICTVOICE_URL}?audio=${encodeURIComponent(q)}&type=2`,
+    `${BAIDU_TTS}?lan=${BAIDU_TTS_LANGS[lang] || "en"}&text=${encodeURIComponent(q)}&spd=3&source=web`,
+  ];
+  let lastError = new Error("no audio source");
+  for (const url of urls) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (!bytes.length) throw new Error("empty audio");
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      }
+      return { ok: true, mime: res.headers.get("content-type") || "audio/mpeg", data: btoa(binary) };
+    } catch (error) {
+      lastError = error;
+    }
   }
-  return { ok: true, mime: res.headers.get("content-type") || "audio/mpeg", data: btoa(binary) };
+  throw lastError;
 }
 
 // AI 解释：文本和上下文交给自己的后端，由后端调用模型。Key 只在后端环境变量里。
@@ -1303,7 +1321,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "FETCH_PRONUNCIATION") {
-    fetchPronunciation(String(message.text || ""))
+    fetchPronunciation(String(message.text || ""), String(message.lang || ""))
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
     return true;
