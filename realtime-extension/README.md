@@ -16,6 +16,8 @@
 网关地址集中在 `gateway-config.js`。生产环境切换域名时，将
 `VOXELYRE_GATEWAY_WS_BASE` 改为 `wss://<网关域名>`，并在 `manifest.json`
 的 `host_permissions` 中加入对应的 `https://<网关域名>/*`。
+
+点击字幕单词查词走同一个网关的 HTTP 接口：`VOXELYRE_DICT_API`（由上面的地址推导，`ws://` → `http://`），本地为 `http://127.0.0.1/languageResource/api/dict/word?q=<文本>`，对应 Nginx 后面的 LanguageResources 服务。单击查单词；多选时把选中的内容整体当作一个短语或短句，只发一次请求。词条卡片上的喇叭按钮播放读音：后台请求有道 `dictvoice` 接口（`VOXELYRE_DICTVOICE_URL`，美音，免费但非公开服务接口），接口不可用时回退到浏览器内置的 `speechSynthesis`。请求由后台 service worker 发出，结果渲染在字幕浮窗的“翻译与解释”面板里。
 | **网站字幕** | 无需识别——劫持原网站自己的字幕请求（参照沉浸式翻译的获取思路，只取不译） | `inject.js`（MAIN world）钩 XHR/fetch 捕获字幕 URL（YouTube `timedtext` / B站 `aisubtitle.hdslb.com`）→ content 桥接 → 后台代抓整份文档（`SUBTITLE_DOC` 回推）→ 解析 JSON3/XML/B站JSON/VTT。YouTube 会主动读取 `captionTracks` 并在存在字幕轨道时自动打开 CC；Bilibili 只监控字幕按钮可用性，不主动点击。 |
 
 字幕按钮与语言探测：YouTube 会返回当前播放器发现的所有字幕语言和 `asr`（AI 自动生成）标记，再按“人工轨道优先、中文/英文次优先”选择一条加载；当前扩展面向英文 ASR，如果只剩 `zh* + asr` 中文 AI 轨道，则跳过网站字幕并继续使用英文 ASR。Bilibili 当前只能看到播放器按钮状态和实际发出的字幕 URL，不能在未请求字幕前枚举全部语言。

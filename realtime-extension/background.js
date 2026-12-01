@@ -8,6 +8,8 @@ importScripts("local-asr/transport.js");
 
 const DEFAULT_ASR_WS = globalThis.VOXELYRE_ASR_WS;
 const DEFAULT_REALTIME_TALK_WS = globalThis.VOXELYRE_REALTIME_TALK_WS;
+const DICT_API_BASE = globalThis.VOXELYRE_DICT_API;
+const DICTVOICE_URL = globalThis.VOXELYRE_DICTVOICE_URL;
 const LEGACY_ASR_WS_URLS = new Set([
   "ws://127.0.0.1:8765/ws",
   "ws://localhost:8765/ws",
@@ -1021,6 +1023,165 @@ async function onMediaRequest(details) {
 }
 
 // ---------- popup / content 消息 ----------
+// 统一查词：优先无需 Key 的免费网页词典，由扩展后台直连（每个用户用各自的 IP，
+// 不经过我们的服务器，也没有服务器 IP 被集体封禁的风险）；未命中时用
+// Hunyuan-MT-7B 翻译补充，最后回退到后端的 ECDICT 词库。
+const YOUDAO_JSONAPI = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=";
+const BAIDU_SUG = "https://fanyi.baidu.com/sug?kw=";
+// 有道考试标签 → ECDICT tag 编码（与 content 的 EXAM_TAG_LABELS 对齐）
+const EXAM_TAG_CODES = { "初中": "zk", "高中": "gk", "CET4": "cet4", "CET6": "cet6", "考研": "ky", "TOEFL": "toefl", "IELTS": "ielts", "GRE": "gre" };
+
+async function fetchJson(url, timeout = 4000) {
+  const res = await fetch(url, { signal: AbortSignal.timeout(timeout) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res.json();
+}
+
+function stripHtml(value) {
+  return typeof value === "string"
+    ? value.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&nbsp;/g, " ").trim()
+    : "";
+}
+
+// 有道 jsonapi：单词和短语都支持。只有带 ec.word（权威词典条目）才算命中。
+function parseYoudao(root, q) {
+  const word = root?.ec?.word;
+  if (!word || typeof word !== "object") return null;
+  const translations = [];
+  const examples = [];
+  const seen = new Set();
+  const addExample = (en, zh) => {
+    en = stripHtml(en);
+    if (!en || seen.has(en)) return;
+    seen.add(en);
+    examples.push({ en, zh: stripHtml(zh) });
+  };
+  for (const tr of word.trs || []) {
+    const tran = stripHtml(tr?.tran);
+    if (!tran) continue;
+    translations.push(tr.pos ? `${tr.pos} ${tran}` : tran);
+    for (const sentence of tr.sentence || []) addExample(sentence.en, sentence.zh);
+  }
+  for (const pair of root.blng_sents_part?.["sentence-pair"] || []) addExample(pair.sentence, pair["sentence-translation"]);
+  const forms = (word.wfs || [])
+    .map((item) => item?.wf)
+    .filter((form) => form?.value)
+    .map((form) => `${form.name || ""} ${form.value}`.trim());
+  const phrases = (root.phrs?.phrs || [])
+    .filter((phrase) => phrase?.headword)
+    .slice(0, 6)
+    .map((phrase) => ({ word: phrase.headword, translation: phrase.translation || "" }));
+  const tag = (root.ec?.exam_type || []).map((name) => EXAM_TAG_CODES[name] || name).join(" ");
+  return {
+    word: word["return-phrase"] || q,
+    phonetic: word.usphone || word.ukphone || "",
+    usphone: word.usphone || "",
+    ukphone: word.ukphone || "",
+    translation: translations,
+    definition: [],
+    exchanges: [],
+    forms,
+    phrases,
+    examples: examples.slice(0, 3),
+    tag,
+  };
+}
+
+// 百度联想：只有速译（"打破僵局; 破冰"），仅当第一项与查询完全一致时采用。
+function parseBaidu(root, q) {
+  if (root?.errno !== 0 || !Array.isArray(root.data)) return null;
+  const hit = root.data.find((item) => item.k?.toLowerCase() === q.toLowerCase());
+  if (!hit?.v) return null;
+  return { word: q, translation: hit.v.split(/\s*;\s*/).filter(Boolean), definition: [], exchanges: [] };
+}
+
+const FREE_DICT_SOURCES = [
+  { source: "youdao", url: (q) => YOUDAO_JSONAPI + encodeURIComponent(q), parse: parseYoudao },
+  { source: "baidu", url: (q) => BAIDU_SUG + encodeURIComponent(q), parse: parseBaidu },
+];
+
+// 多选时传入的是整个短语或短句，一次请求只查这一个文本。
+async function queryDictionary(text, to) {
+  const q = text.trim();
+  if (!q) return { ok: true, found: false, data: null };
+  const tried = [];
+  for (const { source, url, parse } of FREE_DICT_SOURCES) {
+    tried.push(source);
+    try {
+      const data = parse(await fetchJson(url(q)), q);
+      if (data) return { ok: true, found: true, data: { ...data, source, tried } };
+    } catch (_error) {
+      // 该接口不可用，尝试下一个
+    }
+  }
+  // 补充：Hunyuan-MT-7B（SiliconFlow 免费翻译模型，经我们的后端调用，Key 只在后端）。
+  // 只给译文，命中就直接采用；不可用再回退 ECDICT。
+  tried.push("hunyuan");
+  try {
+    // to 为目标语言的英文名（如 English）；不传时后端默认翻译成简体中文
+    const target = String(to || "").trim();
+    const res = await fetch(`${DICT_API_BASE}/ai/translate?q=${encodeURIComponent(q)}${target ? `&to=${encodeURIComponent(target)}` : ""}`, {
+      signal: AbortSignal.timeout(20000),
+    });
+    const body = await res.json();
+    const translation = typeof body?.data === "string" ? body.data.trim() : "";
+    if (res.ok && body?.code === 200 && translation) {
+      return {
+        ok: true,
+        found: true,
+        data: { word: q, translation: [translation], definition: [], exchanges: [], source: "hunyuan", tried },
+        tried,
+      };
+    }
+  } catch (_error) {
+    // 接口不可用，回退 ECDICT
+  }
+  tried.push("ecdict");
+  try {
+    const res = await fetch(`${DICT_API_BASE}/dict/word?q=${encodeURIComponent(q)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const body = await res.json();
+    return { ok: true, found: Boolean(body?.data), data: body?.data ? { ...body.data, source: "ecdict", tried } : null, tried };
+  } catch (error) {
+    return { ok: false, found: false, data: null, error: error.message || String(error), tried };
+  }
+}
+
+// 单词读音：经有道 dictvoice 取回 MP3（type=2 美音），以 base64 返回给 content 播放。
+async function fetchPronunciation(text) {
+  const q = text.trim();
+  if (!q) return { ok: false, error: "empty text" };
+  const res = await fetch(`${DICTVOICE_URL}?audio=${encodeURIComponent(q)}&type=2`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return { ok: true, mime: res.headers.get("content-type") || "audio/mpeg", data: btoa(binary) };
+}
+
+// AI 解释：文本和上下文交给自己的后端，由后端调用模型。Key 只在后端环境变量里。
+async function explainWithAi({ text, context, from, to }) {
+  const q = String(text || "").trim();
+  if (!q) return { ok: false, error: "empty text" };
+  try {
+    const res = await fetch(`${DICT_API_BASE}/ai/explain`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: q, context: String(context || ""), from, to }),
+      signal: AbortSignal.timeout(60000),
+    });
+    const body = await res.json();
+    if (!res.ok || body?.code !== 200) return { ok: false, error: body?.message || `HTTP ${res.status}` };
+    return { ok: true, data: body.data };
+  } catch (error) {
+    return { ok: false, error: error.message || String(error) };
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
@@ -1125,6 +1286,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         reply({ ok: false, body: "", error: error.message || String(error) });
       });
     return false;
+  }
+
+  if (message.type === "QUERY_WORD") {
+    queryDictionary(String(message.q || ""), String(message.to || ""))
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, found: false, data: null, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "EXPLAIN_AI") {
+    explainWithAi(message)
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "FETCH_PRONUNCIATION") {
+    fetchPronunciation(String(message.text || ""))
+      .then((result) => sendResponse(result))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
   }
 
   if (message.type === "ENSURE_OFFSCREEN") {

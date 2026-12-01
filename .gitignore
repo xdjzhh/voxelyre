@@ -39,9 +39,6 @@ build/
 # External/reference projects kept outside this repository history
 realtime-talk/
 immersive-translate/
-LanguageResources/
-LanguageResourcesFront/
-LanguageResourcesBackend/
 logs/
 
 # ASR_GOLANG native worker build/runtime dependencies

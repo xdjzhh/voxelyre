@@ -35,7 +35,9 @@
     "https://*.bilivideo.cn/*",
     "https://*.akamaized.net/*",
     "http://127.0.0.1/*",
-    "http://localhost/*"
+    "http://localhost/*",
+    "https://dict.youdao.com/*",
+    "https://fanyi.baidu.com/*"
   ],
   "background": {
     "service_worker": "background.js"

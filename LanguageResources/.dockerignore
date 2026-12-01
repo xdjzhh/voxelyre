@@ -1,0 +1,11 @@
+.git
+.gitignore
+
+LanguageResourcesFront/node_modules
+LanguageResourcesFront/dist
+
+LanguageResourcesBackend/target
+database/ecdict.csv
+
+*.log
+.env

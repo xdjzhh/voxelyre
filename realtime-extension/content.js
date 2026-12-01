@@ -95,6 +95,8 @@ let suppressWordClickUntil = 0;
 let suppressSubtitleLineClickUntil = 0;
 let wordExplainPanel = null;
 let wordExplainAnchor = null;
+let wordQuerySeq = 0;
+let wordAudio = null;
 let captureOffset = null; // 第一帧音频对应的视频时间，用于字幕时间换算
 
 // 当前视频会话的纯文本字幕历史。只保存时间戳、segmentId 和纯文本，
@@ -706,26 +708,32 @@ function getWordInfo(wordTag) {
   return wordTag?.__subtitleWord || null;
 }
 
-function clearWordSelection(line) {
-  line?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
-}
-
 function clearAllWordSelection() {
   rtList?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
 }
 
+// 含可点击词标签的 segment 行，DOM 顺序即时间顺序
+function getSelectableLines() {
+  return rtList
+    ? Array.from(rtList.querySelectorAll(".rt-line")).filter((line) => line.querySelector(".rt-word"))
+    : [];
+}
+
+// 连续多选：anchor 到 target 之间的所有词。可以跨相邻的两个 segment，更远的 target 忽略
 function selectWordRange(anchor, target) {
-  const line = anchor?.closest(".rt-line");
-  if (!line || !target || target.closest(".rt-line") !== line) return [];
-  line.closest(".rt-list")?.querySelectorAll(".rt-word.selected").forEach((word) => word.classList.remove("selected"));
-  const words = Array.from(line.querySelectorAll(".rt-word"));
+  if (!anchor || !target) return [];
+  const lines = getSelectableLines();
+  const anchorIndex = lines.indexOf(anchor.closest(".rt-line"));
+  const targetIndex = lines.indexOf(target.closest(".rt-line"));
+  if (anchorIndex < 0 || targetIndex < 0 || Math.abs(anchorIndex - targetIndex) > 1) return [];
+  const words = lines
+    .slice(Math.min(anchorIndex, targetIndex), Math.max(anchorIndex, targetIndex) + 1)
+    .flatMap((line) => Array.from(line.querySelectorAll(".rt-word")));
   const start = words.indexOf(anchor);
   const end = words.indexOf(target);
   if (start < 0 || end < 0) return [];
-  const lo = Math.min(start, end);
-  const hi = Math.max(start, end);
-  clearWordSelection(line);
-  const selected = words.slice(lo, hi + 1);
+  clearAllWordSelection();
+  const selected = words.slice(Math.min(start, end), Math.max(start, end) + 1);
   selected.forEach((word) => word.classList.add("selected"));
   return selected;
 }
@@ -761,15 +769,30 @@ function showWordExplainPanel(words) {
     wordExplainPanel.innerHTML = `
       <div class="rt-word-explain-header">
         <strong>翻译与解释</strong>
-        <span>右键关闭</span>
+        <button type="button" class="rt-word-fav" aria-pressed="false" aria-label="收藏" title="收藏">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.7 5.6 6.1.8-4.5 4.2 1.1 6-5.4-3-5.4 3 1.1-6L3.2 9.6l6.1-.8z"/></svg>
+        </button>
       </div>
       <div class="rt-word-explain-body" aria-live="polite"></div>
     `;
+    wordExplainPanel.querySelector(".rt-word-fav").addEventListener("click", (event) => {
+      event.stopPropagation();
+      setWordFavorite(!wordExplainPanel.querySelector(".rt-word-fav").classList.contains("active"));
+    });
     document.body.appendChild(wordExplainPanel);
   }
   wordExplainAnchor = anchor;
   wordExplainPanel.hidden = false;
   positionWordExplainPanel();
+}
+
+// 收藏按钮目前只切换星标状态，真正保存与收藏列表后续再做（入口放在悬浮球菜单）
+function setWordFavorite(active) {
+  const button = wordExplainPanel?.querySelector(".rt-word-fav");
+  if (!button) return;
+  button.classList.toggle("active", active);
+  button.setAttribute("aria-pressed", String(active));
+  button.title = active ? "取消收藏" : "收藏";
 }
 
 document.addEventListener("contextmenu", (event) => {
@@ -819,9 +842,13 @@ function setupWordSelection(root) {
       window.getSelection()?.removeAllRanges();
     };
     const updateTarget = (target) => {
-      if (!target || target.closest(".rt-line") !== state.anchor.closest(".rt-line")) return;
+      if (!target) return;
       state.current = target;
-      if (state.active) state.selected = selectWordRange(state.anchor, target);
+      // 目标可跨到相邻 segment；更远的 segment 由 selectWordRange 忽略，保持现有选区
+      if (state.active) {
+        const selected = selectWordRange(state.anchor, target);
+        if (selected.length) state.selected = selected;
+      }
     };
     const onMove = (moveEvent) => {
       if (moveEvent.pointerId !== state.pointerId) return;
@@ -852,6 +879,7 @@ function setupWordSelection(root) {
         end: Math.max(...infos.map((info) => Number(info.end) || 0)),
         words: infos.map((info) => info.word),
         selectionMode: "multi",
+        context: buildSelectionContext(state.selected),
       });
       showWordExplainPanel(state.selected);
     };
@@ -1247,30 +1275,329 @@ function injectOverlay() {
   makeDraggable(panel.querySelector(".rt-header"));
 }
 
-// 字幕数据库查询钩子：点击定稿字幕中的某个词汇标签时触发。
-// 查询接口暂定——接口确定后在此替换为实际请求
-// （跨域时建议 chrome.runtime.sendMessage 走后台 fetch，后台已有 host_permissions）。
-function querySubtitleDatabase(payload) {
-  // TODO: 查询接口暂定
-  const mode = payload.selectionMode === "multi" ? "MULTI" : "SINGLE";
-  const trace = {
-    selectionMode: payload.selectionMode || "single",
-    segmentId: payload.segmentId,
-    word: payload.word,
-    words: payload.words,
-    text: payload.text,
-    start: payload.start,
-    end: payload.end,
-  };
-  console.info(`[SUBTITLE_QUERY_${mode}] invoked`, trace);
+// 字幕数据库查询：点击定稿字幕中的词时触发统一查词。后台优先直连有道/百度等
+// 无需 Key 的免费网页词典，全部失效时回退到我们后端的 ECDICT 词库。
+// content 脚本不直接跨域请求，统一走 chrome.runtime.sendMessage 由后台 fetch
+// （后台已有 host_permissions）。
+const EXAM_TAG_LABELS = { zk: "中考", gk: "高考", cet4: "四级", cet6: "六级", ky: "考研", toefl: "托福", ielts: "雅思", gre: "GRE" };
+const EXCHANGE_LABELS = { p: "过去式", d: "过去分词", i: "现在分词", 3: "第三人称单数", r: "比较级", t: "最高级", s: "复数" };
+
+function lookupWord(q, to) {
+  return chrome.runtime.sendMessage({ type: "QUERY_WORD", q, to })
+    .then((res) => res || { ok: false, found: false, error: "后台无响应" })
+    .catch((error) => ({ ok: false, found: false, error: error.message || String(error) }));
+}
+
+// 读音：后台经有道 dictvoice 取回 MP3，这里转成 Blob 播放；
+// 接口不可用时回退到浏览器内置语音。
+function stopWordAudio() {
+  if (!wordAudio) return;
+  wordAudio.pause();
+  URL.revokeObjectURL(wordAudio.src);
+  wordAudio = null;
+}
+
+function speakWithWebSpeech(text, button) {
+  if (!window.speechSynthesis) {
+    button?.classList.remove("speaking");
+    return;
+  }
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = "en-US";
+  utterance.addEventListener("end", () => button?.classList.remove("speaking"));
+  utterance.addEventListener("error", () => button?.classList.remove("speaking"));
+  window.speechSynthesis.speak(utterance);
+}
+
+async function playPronunciation(text, button) {
+  stopWordAudio();
+  button.classList.add("speaking");
+  let audio = null;
   try {
-    chrome.runtime.sendMessage({
-      type: "A_LOG",
-      msg: `[SUBTITLE_QUERY_${mode}] ${JSON.stringify(trace)}`,
+    const res = await chrome.runtime.sendMessage({ type: "FETCH_PRONUNCIATION", text });
+    if (!res?.ok) throw new Error(res?.error || "后台无响应");
+    const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
+    audio = new Audio(URL.createObjectURL(new Blob([bytes], { type: res.mime || "audio/mpeg" })));
+    wordAudio = audio;
+    audio.addEventListener("ended", () => {
+      stopWordAudio();
+      button.classList.remove("speaking");
     });
-  } catch (_error) {}
-  setStatus(`查询接口暂定：${payload.word}`);
-  console.info("[SUBTITLE_QUERY]", payload);
+    audio.addEventListener("error", () => {
+      stopWordAudio();
+      speakWithWebSpeech(text, button);
+    });
+    await audio.play();
+  } catch (_error) {
+    if (audio) stopWordAudio();
+    speakWithWebSpeech(text, button);
+  }
+}
+
+function appendWordList(card, className, items) {
+  if (!items?.length) return;
+  const list = document.createElement("ul");
+  list.className = className;
+  for (const text of items) {
+    const li = document.createElement("li");
+    li.textContent = text;
+    list.appendChild(li);
+  }
+  card.appendChild(list);
+}
+
+function renderWordCard(item) {
+  const card = document.createElement("div");
+  card.className = "rt-word-card";
+
+  const head = document.createElement("div");
+  head.className = "rt-word-card-head";
+  const word = document.createElement("strong");
+  word.textContent = item.word;
+  head.appendChild(word);
+  if (item.usphone && item.ukphone) {
+    const phonetic = document.createElement("span");
+    phonetic.className = "rt-word-phonetic";
+    phonetic.textContent = `美 /${item.usphone}/  英 /${item.ukphone}/`;
+    head.appendChild(phonetic);
+  } else if (item.phonetic) {
+    const phonetic = document.createElement("span");
+    phonetic.className = "rt-word-phonetic";
+    phonetic.textContent = item.phonetic;
+    head.appendChild(phonetic);
+  }
+  const speak = document.createElement("button");
+  speak.type = "button";
+  speak.className = "rt-word-speak";
+  speak.title = "播放读音";
+  speak.setAttribute("aria-label", `播放 ${item.word} 的读音`);
+  speak.innerHTML =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  speak.addEventListener("click", (event) => {
+    event.stopPropagation();
+    void playPronunciation(item.word, speak);
+  });
+  head.appendChild(speak);
+  card.appendChild(head);
+
+  const tags = [];
+  if (item.oxford) tags.push("牛津");
+  if (item.collins) tags.push(`柯林斯 ${"★".repeat(item.collins)}`);
+  for (const tag of String(item.tag || "").split(/\s+/).filter(Boolean)) {
+    tags.push(EXAM_TAG_LABELS[tag] || tag);
+  }
+  if (tags.length) {
+    const tagRow = document.createElement("div");
+    tagRow.className = "rt-word-tags";
+    for (const text of tags) {
+      const tag = document.createElement("span");
+      tag.className = "rt-word-tag";
+      tag.textContent = text;
+      tagRow.appendChild(tag);
+    }
+    card.appendChild(tagRow);
+  }
+
+  appendWordList(card, "rt-word-list", item.translation);
+  appendWordList(card, "rt-word-list rt-word-defs", item.definition);
+
+  const exchanges = (item.exchanges || [])
+    .map((entry) => {
+      const [type, value] = entry.split(/:(.+)/);
+      return value ? `${EXCHANGE_LABELS[type] || type} ${value}` : "";
+    })
+    .filter(Boolean);
+  if (item.original) exchanges.unshift(`原形 ${item.original}`);
+  if (item.forms?.length) exchanges.push(...item.forms);
+  if (exchanges.length) {
+    const exchange = document.createElement("div");
+    exchange.className = "rt-word-exchange";
+    exchange.textContent = exchanges.join(" · ");
+    card.appendChild(exchange);
+  }
+
+  if (item.phrases?.length) {
+    const phrases = document.createElement("div");
+    phrases.className = "rt-word-phrases";
+    for (const phrase of item.phrases) {
+      const row = document.createElement("div");
+      const headword = document.createElement("span");
+      headword.textContent = phrase.word;
+      row.appendChild(headword);
+      if (phrase.translation) {
+        const translation = document.createElement("span");
+        translation.textContent = phrase.translation;
+        row.appendChild(translation);
+      }
+      phrases.appendChild(row);
+    }
+    card.appendChild(phrases);
+  }
+
+  if (item.examples?.length) {
+    const examples = document.createElement("div");
+    examples.className = "rt-word-examples";
+    for (const example of item.examples) {
+      const row = document.createElement("p");
+      const en = document.createElement("span");
+      en.textContent = example.en;
+      const zh = document.createElement("span");
+      zh.textContent = example.zh || "";
+      row.append(en, zh);
+      examples.appendChild(row);
+    }
+    card.appendChild(examples);
+  }
+  return card;
+}
+
+function lookupAiExplain(payload) {
+  return chrome.runtime.sendMessage({ type: "EXPLAIN_AI", ...payload })
+    .then((res) => res || { ok: false, error: "后台无响应" })
+    .catch((error) => ({ ok: false, error: error.message || String(error) }));
+}
+
+function detectSourceLanguage(text) {
+  if (/[\u3040-\u30ff\uff66-\uff9f]/.test(text)) return "Japanese";
+  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return "Korean";
+  if (/[\u4e00-\u9fff]/.test(text)) return "Chinese";
+  return "English";
+}
+
+function getLineText(line) {
+  const info = line?.querySelector(".rt-word")?.__subtitleWord;
+  if (info?.text) return info.text;
+  return (line?.querySelector(".rt-text")?.textContent || "").replace(/^[✓↻…]\s*/, "").trim();
+}
+
+// AI 解释的上下文：选中的 1~2 个 segment + 第一个选中 segment 的前一条 + 最后一个的后一条
+function buildSelectionContext(selectedWords) {
+  if (!rtList) return "";
+  const lines = Array.from(rtList.querySelectorAll(".rt-line"));
+  const indexes = [...new Set(selectedWords.map((word) => word.closest(".rt-line")))]
+    .filter(Boolean)
+    .map((line) => lines.indexOf(line))
+    .filter((index) => index >= 0);
+  if (!indexes.length) return "";
+  const first = Math.min(...indexes);
+  const last = Math.max(...indexes);
+  const context = [];
+  if (lines[first - 1]) context.push(getLineText(lines[first - 1]));
+  for (let i = first; i <= last; i++) context.push(getLineText(lines[i]));
+  if (lines[last + 1]) context.push(getLineText(lines[last + 1]));
+  return context.filter(Boolean).join("\n");
+}
+
+function appendAiText(box, className, text) {
+  const row = document.createElement("p");
+  row.className = className;
+  row.textContent = text;
+  box.appendChild(row);
+  return row;
+}
+
+// 多词短语/短句的 AI 解释：词典结果优先，AI 作为补充，点击才请求
+function renderAiExplain({ text, context, seq }) {
+  const box = document.createElement("div");
+  box.className = "rt-word-ai";
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "rt-word-ai-btn";
+  button.textContent = "AI 解释";
+  button.addEventListener("click", async (event) => {
+    event.stopPropagation();
+    box.querySelector(".rt-word-ai-status")?.remove();
+    // 等待动画：三个依次起伏的圆点，替代按钮
+    const loading = document.createElement("div");
+    loading.className = "rt-word-ai-loading";
+    loading.setAttribute("aria-label", "AI 正在思考");
+    loading.innerHTML = `
+      <span class="rt-word-ai-dots"><span class="rt-word-ai-dot"></span><span class="rt-word-ai-dot"></span><span class="rt-word-ai-dot"></span></span>
+      <span class="rt-word-ai-loading-text">AI 正在思考…</span>
+    `;
+    box.appendChild(loading);
+    button.hidden = true;
+    const res = await lookupAiExplain({ text, context, from: detectSourceLanguage(text) });
+    loading.remove();
+    if (seq !== wordQuerySeq || !box.isConnected) return;
+    if (!res.ok) {
+      button.hidden = false;
+      appendAiText(box, "rt-word-ai-status", `AI 解释失败：${res.error}`);
+      return;
+    }
+    const data = res.data && typeof res.data === "object" ? res.data : {};
+    const result = document.createElement("div");
+    result.className = "rt-word-ai-result";
+    if (data.translation) appendAiText(result, "rt-word-ai-translation", data.translation);
+    for (const definition of data.definitions || []) {
+      const row = appendAiText(result, "rt-word-ai-def", [definition.pos, definition.meaning].filter(Boolean).join(" "));
+      if (definition.example?.source) {
+        const example = document.createElement("span");
+        example.textContent = `${definition.example.source} ${definition.example.target || ""}`.trim();
+        row.appendChild(example);
+      }
+    }
+    if (data.contextual_analysis) {
+      appendAiText(result, "rt-word-ai-note", data.contextual_analysis).prepend(makeAiLabel("场景解析"));
+    }
+    const examples = (data.examples || []).filter((example) => example?.source);
+    if (examples.length) {
+      const list = document.createElement("div");
+      list.className = "rt-word-ai-examples";
+      list.appendChild(makeAiLabel("例句"));
+      for (const example of examples) {
+        const row = appendAiText(list, "rt-word-ai-example", example.source);
+        if (example.target) {
+          const target = document.createElement("span");
+          target.textContent = example.target;
+          row.appendChild(target);
+        }
+      }
+      result.appendChild(list);
+    }
+    if (!result.childElementCount) appendAiText(box, "rt-word-ai-status", "AI 未返回解释");
+    else box.appendChild(result);
+    button.remove();
+    positionWordExplainPanel();
+  });
+  box.appendChild(button);
+  return box;
+}
+
+function makeAiLabel(text) {
+  const label = document.createElement("span");
+  label.className = "rt-word-label";
+  label.textContent = text;
+  return label;
+}
+
+async function querySubtitleDatabase(payload) {
+  const multi = payload.selectionMode === "multi";
+  const words = multi ? payload.words : [payload.word];
+  const seq = ++wordQuerySeq;
+  setWordFavorite(false);
+
+  // 多选的内容整体当作一个短语或短句，只查一次，不拆成单个词
+  const text = words.join(" ");
+  // 查询目标：选中的是中文就查成英文，其余语言都查成中文
+  const res = await lookupWord(text, detectSourceLanguage(text) === "Chinese" ? "English" : "");
+  if (seq !== wordQuerySeq) return;
+
+  const body = wordExplainPanel?.querySelector(".rt-word-explain-body");
+  if (!body) return;
+  body.replaceChildren();
+  if (res.found) {
+    body.appendChild(renderWordCard(res.data));
+    setStatus(`查词完成：${text}`);
+  } else {
+    const status = document.createElement("div");
+    status.className = "rt-word-status";
+    status.textContent = res.ok ? `所有词典均未找到：${text}` : `查询失败：${res.error}`;
+    body.appendChild(status);
+    setStatus(status.textContent);
+  }
+  if (multi) body.appendChild(renderAiExplain({ text, context: payload.context || "", seq }));
+  positionWordExplainPanel();
 }
 
 // 字幕渲染：同 segmentId 替换（partial 修正不堆叠）；带视频内起始时间，点击跳转
@@ -1417,7 +1744,7 @@ function renderSubtitle(j) {
           start: startSec,
           end: Number(line.dataset.end),
         };
-        wordTag.title = "单击查询并选中；按住左键拖动可选择多个词";
+        wordTag.title = "单击查询并选中；按住左键拖动可选择多个词（可跨相邻两句）";
         wordTag.addEventListener("click", (e) => {
           e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
           if (Date.now() < suppressWordClickUntil) return;

@@ -1,0 +1,93 @@
+services:
+  backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: language-resources-backend:local
+    container_name: language-resources-backend
+    restart: unless-stopped
+    ports:
+      - "${BACKEND_BIND_IP:-127.0.0.1}:${BACKEND_PORT:-8080}:8080"
+    expose:
+      - "8080"
+    environment:
+      # Spring Boot listens inside the container on this port.
+      SERVER_PORT: 8080
+
+      # In Docker, postgres is the service name; localhost would mean the
+      # backend container itself.
+      SPRING_DATASOURCE_URL: jdbc:postgresql://${POSTGRES_HOST:-postgres}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-LanguageResources}
+      SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+
+      # MinIO is private to the Compose network and is reached by service name.
+      MINIO_ENDPOINT: http://${MINIO_HOST:-minio}:${MINIO_PORT:-9000}
+      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+      MINIO_BUCKET: ${MINIO_BUCKET:-language-resources}
+
+      # AI 解释（OpenAI 兼容接口，默认智谱 glm-4-flash 系列，免费）。
+      # Key 只放在 .env，不写入代码仓库。
+      API_KEY: ${API_KEY:-${API_KEY:-}}
+      BASE_URL: ${BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
+      MODEL: ${MODEL:-glm-4-flash-250414}
+      # 兜底：主模型不可用时依次尝试 SiliconFlow 的免费小模型（逗号分隔）。
+      FALLBACK_API_KEY: ${FALLBACK_API_KEY:-}
+      FALLBACK_BASE_URL: ${FALLBACK_BASE_URL:-https://api.siliconflow.cn/v1}
+      FALLBACK_MODELS: ${FALLBACK_MODELS:-THUDM/GLM-4-9B-0414,Qwen/Qwen3-8B}
+      # 提示词从挂载的文件读取：改完只需 docker compose restart backend，不用重新 build。
+      AI_PROMPT_PATH: file:/app/prompts/zhipu-selection-system.txt
+    volumes:
+      - ./LanguageResourcesBackend/src/main/resources/prompts:/app/prompts:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_started
+
+  postgres:
+    image: postgres:17
+    container_name: language-resources-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-LanguageResources}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+
+      # Runs once when this PostgreSQL volume is created. The script creates
+      # both application tables and imports ECDICT CSV from the database directory.
+      - ./database/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./database/ecdict.csv:/data/ecdict.csv:ro
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+    # PostgreSQL is intentionally not published to the host. For local tools,
+    # temporarily add: 127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432
+
+  minio:
+    image: ${MINIO_IMAGE:-dappros/minio:RELEASE.2025-09-07T16-13-09Z}
+    container_name: language-resources-minio
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
+    volumes:
+      - minio-data:/data
+    expose:
+      - "9000"
+      - "9001"
+
+    # MinIO API and console are intentionally private. For local administration,
+    # temporarily add: 127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001
+
+volumes:
+  postgres-data:
+  minio-data:
