@@ -49,8 +49,8 @@
         "https://www.youtube.com/*",
         "https://www.bilibili.com/*"
       ],
-      "js": ["content.js"],
-      "css": ["overlay.css"],
+      "js": ["word-card.js", "content.js"],
+      "css": ["overlay.css", "word-card.css"],
       "run_at": "document_idle"
     },
     {

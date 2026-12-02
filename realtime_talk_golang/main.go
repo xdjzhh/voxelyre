@@ -247,17 +247,22 @@ func relayQwen(s *session) {
 			_ = s.sendBrowser(kind, payload)
 			continue
 		}
+		ready := false
 		var event map[string]any
 		if json.Unmarshal(payload, &event) == nil {
 			switch event["type"] {
 			case "session.created":
 				_ = s.sendQwen(s.pending)
 			case "session.updated":
-				_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.ready", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID, "streamId": s.realtimeSessionID}))
+				ready = true
 			}
 		}
 		if err := s.sendBrowser(websocket.TextMessage, payload); err != nil {
 			return
+		}
+		// session.ready 必须排在 session.updated 之后，否则浏览器会把“可以说话”的状态覆盖成“配置完成”
+		if ready {
+			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.ready", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID, "streamId": s.realtimeSessionID}))
 		}
 	}
 }
@@ -306,6 +311,7 @@ func relayBrowser(s *session, c config) {
 				return
 			}
 		case "client.log":
+			log.Printf("[REALTIME_TALK_CLIENT] session=%s %s", s.realtimeSessionID[:8], event["message"])
 		default:
 			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "error", "error": map[string]string{"code": "unsupported_event", "message": "unsupported client event: " + typ}}))
 		}
@@ -373,7 +379,7 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 	go relayQwen(s)
 	relayBrowser(s, c)
 	s.close("handler_exit", 1000)
-	log.Printf("[REALTIME_TALK_SESSION] CLOSED realtimeSessionID=%s reason=%v activeSessions=%d", s.realtimeSessionID, s.reason.Load(), len(reg.list()))
+	log.Printf("[REALTIME_TALK_SESSION] CLOSED realtimeSessionID=%s reason=%v activeSessions=%d audioFrames=%d audioBytes=%d", s.realtimeSessionID, s.reason.Load(), len(reg.list()), s.audioFrames.Load(), s.audioBytes.Load())
 }
 
 func main() {

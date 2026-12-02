@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="color-scheme" content="light">
+  <title>收藏回顾 · Voxelyre</title>
+  <link rel="stylesheet" href="options.css">
+  <link rel="stylesheet" href="word-card.css">
+  <link rel="stylesheet" href="review.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-logo" src="icons/voxelyre-32.png" alt="">
+      <span class="brand-name">Voxelyre</span>
+      <span id="appVersion" class="brand-version"></span>
+    </div>
+    <div class="topbar-side">
+      <span class="topbar-note">收藏仅保存在本机</span>
+      <a class="ghost-button" href="options.html">返回设置</a>
+    </div>
+  </header>
+
+  <main class="review-page">
+    <div class="content-head">
+      <div>
+        <h1>收藏回顾</h1>
+        <p class="review-sub">词典查询与 AI 解释两部分都按视频页的卡片样式显示，最新的排在前面。点卡片上的喇叭可以播放读音。</p>
+      </div>
+    </div>
+
+    <div class="review-toolbar">
+      <input id="reviewSearch" class="control-input" type="search" placeholder="搜索单词、释义或 AI 解释" aria-label="搜索收藏" autocomplete="off">
+    </div>
+
+    <p id="reviewCount" class="review-count"></p>
+    <p id="reviewEmpty" class="review-empty" hidden></p>
+    <div id="reviewList" class="review-list"></div>
+
+    <footer class="page-footer">Voxelyre · 仅本地显示与处理</footer>
+  </main>
+
+  <script src="favorites-sync.js"></script>
+  <script src="word-card.js"></script>
+  <script src="review.js"></script>
+</body>
+</html>

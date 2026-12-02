@@ -5,6 +5,7 @@ importScripts("gateway-config.js");
 // B：仅在 A 不可用时尝试抓取可独立播放的媒体直链并由 offscreen 陪播。
 
 importScripts("local-asr/transport.js");
+importScripts("favorites-sync.js");
 
 const DEFAULT_ASR_WS = globalThis.VOXELYRE_ASR_WS;
 const DEFAULT_REALTIME_TALK_WS = globalThis.VOXELYRE_REALTIME_TALK_WS;
@@ -272,6 +273,9 @@ let realtimeTalkSessionId = null;
 let realtimeTalkReady = false;
 let realtimeTalkExpectedClose = false;
 let realtimeTalkOpChain = Promise.resolve();
+// 诊断计数：转发的 PCM 帧数，以及是否已打印过丢帧原因
+let realtimeTalkPcmForwarded = 0;
+let realtimeTalkPcmDropLogged = false;
 
 function serializeRealtimeTalkOp(task) {
   const run = realtimeTalkOpChain.then(task, task);
@@ -321,6 +325,8 @@ async function ensureRealtimeTalkWs(startMessage) {
   realtimeTalkWs = socket;
   realtimeTalkReady = false;
   realtimeTalkExpectedClose = false;
+  realtimeTalkPcmForwarded = 0;
+  realtimeTalkPcmDropLogged = false;
   socket.binaryType = "arraybuffer";
   socket.onopen = () => {
     if (realtimeTalkWs !== socket) return;
@@ -380,8 +386,18 @@ async function handleRealtimeTalkPortMessage(port, message) {
     return;
   }
   if (message.type === "pcm") {
-    if (port !== realtimeTalkActivePort || !realtimeTalkReady || !realtimeTalkWs || realtimeTalkWs.readyState !== WebSocket.OPEN) return;
-    if (message.data instanceof ArrayBuffer) realtimeTalkWs.send(message.data);
+    // 诊断日志走同一条 WS 送到中继（中继会打印 client.log），每类只打一次，避免刷屏
+    const diag = (text) => {
+      try { realtimeTalkWs?.readyState === WebSocket.OPEN && realtimeTalkWs.send(JSON.stringify({ type: "client.log", message: `[Voxelyre][bg] ${text}` })); } catch (_error) {}
+    };
+    if (port !== realtimeTalkActivePort) { if (!realtimeTalkPcmDropLogged) { realtimeTalkPcmDropLogged = true; diag("pcm dropped: port is not the active talk port"); } return; }
+    if (!realtimeTalkReady) { if (!realtimeTalkPcmDropLogged) { realtimeTalkPcmDropLogged = true; diag("pcm dropped: session.ready not received yet"); } return; }
+    if (!realtimeTalkWs || realtimeTalkWs.readyState !== WebSocket.OPEN) { if (!realtimeTalkPcmDropLogged) { realtimeTalkPcmDropLogged = true; diag("pcm dropped: talk WebSocket is not open"); } return; }
+    if (typeof message.b64 !== "string") { if (!realtimeTalkPcmDropLogged) { realtimeTalkPcmDropLogged = true; diag(`pcm dropped: payload is ${Object.prototype.toString.call(message.b64)}`); } return; }
+    const frame = b64ToBuf(message.b64);
+    realtimeTalkPcmForwarded += 1;
+    if (realtimeTalkPcmForwarded === 1 || realtimeTalkPcmForwarded === 200) diag(`pcm forwarded #${realtimeTalkPcmForwarded} bytes=${frame.byteLength}`);
+    realtimeTalkWs.send(frame);
     return;
   }
   if (message.type === "client.log") {
@@ -1028,7 +1044,7 @@ async function onMediaRequest(details) {
 // Hunyuan-MT-7B 翻译补充，最后回退到后端的 ECDICT 词库。
 const YOUDAO_JSONAPI = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=";
 const BAIDU_SUG = "https://fanyi.baidu.com/sug?kw=";
-// 有道考试标签 → ECDICT tag 编码（与 content 的 EXAM_TAG_LABELS 对齐）
+// 有道考试标签 → ECDICT tag 编码（与 word-card.js 的 EXAM_TAG_LABELS 对齐）
 const EXAM_TAG_CODES = { "初中": "zk", "高中": "gk", "CET4": "cet4", "CET6": "cet6", "考研": "ky", "TOEFL": "toefl", "IELTS": "ielts", "GRE": "gre" };
 
 async function fetchJson(url, timeout = 4000) {
@@ -1199,6 +1215,12 @@ async function explainWithAi({ text, context, from, to }) {
     return { ok: false, error: error.message || String(error) };
   }
 }
+
+// 收藏变化时把最新列表写入用户在设置页选定的文件；未选文件或未授权时 write 内部会直接返回
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local" || !changes[globalThis.VoxelyreFileSync.FAVORITES_KEY]) return;
+  globalThis.VoxelyreFileSync.write().catch(() => {});
+});
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;

@@ -434,6 +434,8 @@ function handleTalkEvent(event) {
   }
   if (type === "session.updated") {
     talkLog("qwen session updated; waiting for ready gate");
+    // 中继在转发 session.updated 之前就先发了 session.ready；已就绪时不能把状态退回“配置完成”
+    if (talkReady) return;
     setTalkState("模型配置完成", "connecting");
     return;
   }
@@ -606,7 +608,8 @@ async function startTalkSession() {
         }
         return;
       }
-      try { talkPort?.postMessage({ type: "pcm", data }); } catch (_error) {}
+      // 扩展内部消息通道不能传 ArrayBuffer（到后台会变成空对象），和字幕链路一样用 base64
+      try { talkPort?.postMessage({ type: "pcm", b64: i16ToB64(new Int16Array(data)) }); } catch (_error) {}
       const now = Date.now();
       if (talkAudioChunks === 1 || now - talkAudioLastLogAt >= 1000) {
         talkAudioLastLogAt = now;
@@ -783,7 +786,7 @@ function showWordExplainPanel(words) {
     `;
     wordExplainPanel.querySelector(".rt-word-fav").addEventListener("click", (event) => {
       event.stopPropagation();
-      setWordFavorite(!wordExplainPanel.querySelector(".rt-word-fav").classList.contains("active"));
+      void toggleWordFavorite();
     });
     setupWordCopy(wordExplainPanel);
     document.body.appendChild(wordExplainPanel);
@@ -817,7 +820,54 @@ function setupWordCopy(panel) {
   });
 }
 
-// 收藏按钮目前只切换星标状态，真正保存与收藏列表后续再做（入口放在悬浮球菜单）
+// ---------- 收藏：只存浏览器本地（chrome.storage.local），不经过服务器 ----------
+const FAVORITES_KEY = "wordFavorites";
+// 当前卡片对应的收藏记录，查词完成时生成，点星标时写入
+let currentWordFavorite = null;
+const favoriteKey = (text) => String(text || "").trim().toLowerCase();
+
+async function loadFavorites() {
+  const stored = await chrome.storage.local.get(FAVORITES_KEY).catch(() => ({}));
+  return Array.isArray(stored?.[FAVORITES_KEY]) ? stored[FAVORITES_KEY] : [];
+}
+
+async function toggleWordFavorite() {
+  if (!currentWordFavorite) return;
+  const seq = wordQuerySeq;
+  const text = currentWordFavorite.text;
+  const key = favoriteKey(text);
+  const favorites = await loadFavorites();
+  const exists = favorites.some((item) => favoriteKey(item?.text) === key);
+  const next = exists
+    ? favorites.filter((item) => favoriteKey(item?.text) !== key)
+    : [...favorites, { ...currentWordFavorite, createdAt: new Date().toISOString() }];
+  await chrome.storage.local.set({ [FAVORITES_KEY]: next });
+  if (seq !== wordQuerySeq) return;
+  setWordFavorite(!exists);
+}
+
+// 查词后回显卡片星标：是否已收藏以本地收藏列表为准
+function refreshWordFavoriteState(seq, text) {
+  loadFavorites().then((favorites) => {
+    if (seq !== wordQuerySeq) return;
+    setWordFavorite(favorites.some((item) => favoriteKey(item?.text) === favoriteKey(text)));
+  }).catch(() => {});
+}
+
+// AI 解释只在点击后才请求，结果到达时补写进收藏记录（已收藏的词条直接更新）
+async function rememberAiExplain(data) {
+  const favorite = currentWordFavorite;
+  if (!favorite) return;
+  favorite.ai = data;
+  const key = favoriteKey(favorite.text);
+  const favorites = await loadFavorites();
+  if (!favorites.some((item) => favoriteKey(item?.text) === key)) return;
+  await chrome.storage.local.set({
+    [FAVORITES_KEY]: favorites.map((item) => (favoriteKey(item?.text) === key ? { ...item, ai: data } : item)),
+  });
+}
+
+// 切换星标外观；是否已收藏以本地收藏列表为准
 function setWordFavorite(active) {
   const button = wordExplainPanel?.querySelector(".rt-word-fav");
   if (!button) return;
@@ -1114,7 +1164,7 @@ function ensureFloatingBall() {
       </button>
       <button class="rt-float-action" type="button" data-float-action="settings" role="menuitem" title="打开后台设置">
         <span class="rt-float-action-icon" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z"></path><path d="m19 13.4 1.2 1-.1 1.8-1.7 1-1.4-.4-1.1.7-.2 1.5-1.6.8-1.5-1-1.3.4-1 1.2-1.7-.5-.5-1.8-1.3-.8-1.5.3-1.2-1.3.7-1.6-.6-1.4-1.5-.7.1-1.8 1.7-1 1.4.4 1.1-.7.2-1.5 1.6-.8 1.5 1 1.3-.4 1-1.2 1.7.5.5 1.8 1.3.8 1.5-.3Z"></path></svg>
+          <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"></circle><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path></svg>
         </span><span>后台设置</span>
       </button>
     </div>
@@ -1310,8 +1360,10 @@ function injectOverlay() {
 // 无需 Key 的免费网页词典，全部失效时回退到我们后端的 ECDICT 词库。
 // content 脚本不直接跨域请求，统一走 chrome.runtime.sendMessage 由后台 fetch
 // （后台已有 host_permissions）。
-const EXAM_TAG_LABELS = { zk: "中考", gk: "高考", cet4: "四级", cet6: "六级", ky: "考研", toefl: "托福", ielts: "雅思", gre: "GRE" };
-const EXCHANGE_LABELS = { p: "过去式", d: "过去分词", i: "现在分词", 3: "第三人称单数", r: "比较级", t: "最高级", s: "复数" };
+
+// 卡片渲染、语言判断与读音：和设置页“收藏回顾”共用 word-card.js
+const detectSourceLanguage = globalThis.VoxelyreWordCard.detectSourceLanguage;
+const { play: playPronunciation, stop: stopWordAudio } = globalThis.VoxelyreWordCard.createSpeaker();
 
 function lookupWord(q, to) {
   return chrome.runtime.sendMessage({ type: "QUERY_WORD", q, to })
@@ -1319,186 +1371,10 @@ function lookupWord(q, to) {
     .catch((error) => ({ ok: false, found: false, error: error.message || String(error) }));
 }
 
-// 读音：后台经有道 dictvoice 取回 MP3，这里转成 Blob 播放；
-// 接口不可用时回退到浏览器内置语音。
-function stopWordAudio() {
-  if (!wordAudio) return;
-  wordAudio.pause();
-  URL.revokeObjectURL(wordAudio.src);
-  wordAudio = null;
-}
-
-const WEB_SPEECH_LANGS = { Chinese: "zh-CN", Japanese: "ja-JP", Korean: "ko-KR", English: "en-US" };
-
-function speakWithWebSpeech(text, button) {
-  if (!window.speechSynthesis) {
-    button?.classList.remove("speaking");
-    return;
-  }
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = WEB_SPEECH_LANGS[detectSourceLanguage(text)];
-  // 优先用本机语音（Windows 自带，如 Microsoft Zira）；不指定时浏览器可能选联网语音，网络不通就没声音
-  const localVoice = window.speechSynthesis.getVoices()
-    .find((voice) => voice.localService && voice.lang.toLowerCase().startsWith(utterance.lang.split("-")[0]));
-  if (localVoice) utterance.voice = localVoice;
-  utterance.addEventListener("end", () => button?.classList.remove("speaking"));
-  utterance.addEventListener("error", () => button?.classList.remove("speaking"));
-  window.speechSynthesis.speak(utterance);
-}
-
-async function playPronunciation(text, button) {
-  stopWordAudio();
-  button.classList.add("speaking");
-  let audio = null;
-  try {
-    const res = await chrome.runtime.sendMessage({ type: "FETCH_PRONUNCIATION", text, lang: detectSourceLanguage(text) });
-    if (!res?.ok) throw new Error(res?.error || "后台无响应");
-    const bytes = Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0));
-    audio = new Audio(URL.createObjectURL(new Blob([bytes], { type: res.mime || "audio/mpeg" })));
-    wordAudio = audio;
-    audio.addEventListener("ended", () => {
-      stopWordAudio();
-      button.classList.remove("speaking");
-    });
-    audio.addEventListener("error", () => {
-      stopWordAudio();
-      speakWithWebSpeech(text, button);
-    });
-    await audio.play();
-  } catch (_error) {
-    if (audio) stopWordAudio();
-    speakWithWebSpeech(text, button);
-  }
-}
-
-function appendWordList(card, className, items) {
-  if (!items?.length) return;
-  const list = document.createElement("ul");
-  list.className = className;
-  for (const text of items) {
-    const li = document.createElement("li");
-    li.textContent = text;
-    list.appendChild(li);
-  }
-  card.appendChild(list);
-}
-
-function renderWordCard(item) {
-  const card = document.createElement("div");
-  card.className = "rt-word-card";
-
-  const head = document.createElement("div");
-  head.className = "rt-word-card-head";
-  const word = document.createElement("strong");
-  word.textContent = item.word;
-  head.appendChild(word);
-  if (item.usphone && item.ukphone) {
-    const phonetic = document.createElement("span");
-    phonetic.className = "rt-word-phonetic";
-    phonetic.textContent = `美 /${item.usphone}/  英 /${item.ukphone}/`;
-    head.appendChild(phonetic);
-  } else if (item.phonetic) {
-    const phonetic = document.createElement("span");
-    phonetic.className = "rt-word-phonetic";
-    phonetic.textContent = item.phonetic;
-    head.appendChild(phonetic);
-  }
-  const speak = document.createElement("button");
-  speak.type = "button";
-  speak.className = "rt-word-speak";
-  speak.title = "播放读音";
-  speak.setAttribute("aria-label", `播放 ${item.word} 的读音`);
-  speak.innerHTML =
-    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4zM16.5 8.5a5 5 0 0 1 0 7M19 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
-  speak.addEventListener("click", (event) => {
-    event.stopPropagation();
-    void playPronunciation(item.word, speak);
-  });
-  head.appendChild(speak);
-  card.appendChild(head);
-
-  const tags = [];
-  if (item.oxford) tags.push("牛津");
-  if (item.collins) tags.push(`柯林斯 ${"★".repeat(item.collins)}`);
-  for (const tag of String(item.tag || "").split(/\s+/).filter(Boolean)) {
-    tags.push(EXAM_TAG_LABELS[tag] || tag);
-  }
-  if (tags.length) {
-    const tagRow = document.createElement("div");
-    tagRow.className = "rt-word-tags";
-    for (const text of tags) {
-      const tag = document.createElement("span");
-      tag.className = "rt-word-tag";
-      tag.textContent = text;
-      tagRow.appendChild(tag);
-    }
-    card.appendChild(tagRow);
-  }
-
-  appendWordList(card, "rt-word-list", item.translation);
-  appendWordList(card, "rt-word-list rt-word-defs", item.definition);
-
-  const exchanges = (item.exchanges || [])
-    .map((entry) => {
-      const [type, value] = entry.split(/:(.+)/);
-      return value ? `${EXCHANGE_LABELS[type] || type} ${value}` : "";
-    })
-    .filter(Boolean);
-  if (item.original) exchanges.unshift(`原形 ${item.original}`);
-  if (item.forms?.length) exchanges.push(...item.forms);
-  if (exchanges.length) {
-    const exchange = document.createElement("div");
-    exchange.className = "rt-word-exchange";
-    exchange.textContent = exchanges.join(" · ");
-    card.appendChild(exchange);
-  }
-
-  if (item.phrases?.length) {
-    const phrases = document.createElement("div");
-    phrases.className = "rt-word-phrases";
-    for (const phrase of item.phrases) {
-      const row = document.createElement("div");
-      const headword = document.createElement("span");
-      headword.textContent = phrase.word;
-      row.appendChild(headword);
-      if (phrase.translation) {
-        const translation = document.createElement("span");
-        translation.textContent = phrase.translation;
-        row.appendChild(translation);
-      }
-      phrases.appendChild(row);
-    }
-    card.appendChild(phrases);
-  }
-
-  if (item.examples?.length) {
-    const examples = document.createElement("div");
-    examples.className = "rt-word-examples";
-    for (const example of item.examples) {
-      const row = document.createElement("p");
-      const en = document.createElement("span");
-      en.textContent = example.en;
-      const zh = document.createElement("span");
-      zh.textContent = example.zh || "";
-      row.append(en, zh);
-      examples.appendChild(row);
-    }
-    card.appendChild(examples);
-  }
-  return card;
-}
-
 function lookupAiExplain(payload) {
   return chrome.runtime.sendMessage({ type: "EXPLAIN_AI", ...payload })
     .then((res) => res || { ok: false, error: "后台无响应" })
     .catch((error) => ({ ok: false, error: error.message || String(error) }));
-}
-
-function detectSourceLanguage(text) {
-  if (/[\u3040-\u30ff\uff66-\uff9f]/.test(text)) return "Japanese";
-  if (/[\uac00-\ud7af\u1100-\u11ff]/.test(text)) return "Korean";
-  if (/[\u4e00-\u9fff]/.test(text)) return "Chinese";
-  return "English";
 }
 
 function getLineText(line) {
@@ -1563,49 +1439,19 @@ function renderAiExplain({ text, context, seq }) {
       return;
     }
     const data = res.data && typeof res.data === "object" ? res.data : {};
-    const result = document.createElement("div");
-    result.className = "rt-word-ai-result";
-    if (data.translation) appendAiText(result, "rt-word-ai-translation", data.translation);
-    for (const definition of data.definitions || []) {
-      const row = appendAiText(result, "rt-word-ai-def", [definition.pos, definition.meaning].filter(Boolean).join(" "));
-      if (definition.example?.source) {
-        const example = document.createElement("span");
-        example.textContent = `${definition.example.source} ${definition.example.target || ""}`.trim();
-        row.appendChild(example);
-      }
+    const result = VoxelyreWordCard.renderAiResult(data);
+    if (!result) {
+      button.hidden = false;
+      appendAiText(box, "rt-word-ai-status", "AI 未返回解释");
+    } else {
+      box.appendChild(result);
+      button.remove();
     }
-    if (data.contextual_analysis) {
-      appendAiText(result, "rt-word-ai-note", data.contextual_analysis).prepend(makeAiLabel("场景解析"));
-    }
-    const examples = (data.examples || []).filter((example) => example?.source);
-    if (examples.length) {
-      const list = document.createElement("div");
-      list.className = "rt-word-ai-examples";
-      list.appendChild(makeAiLabel("例句"));
-      for (const example of examples) {
-        const row = appendAiText(list, "rt-word-ai-example", example.source);
-        if (example.target) {
-          const target = document.createElement("span");
-          target.textContent = example.target;
-          row.appendChild(target);
-        }
-      }
-      result.appendChild(list);
-    }
-    if (!result.childElementCount) appendAiText(box, "rt-word-ai-status", "AI 未返回解释");
-    else box.appendChild(result);
-    button.remove();
+    void rememberAiExplain(data);
     positionWordExplainPanel();
   });
   box.appendChild(button);
   return box;
-}
-
-function makeAiLabel(text) {
-  const label = document.createElement("span");
-  label.className = "rt-word-label";
-  label.textContent = text;
-  return label;
 }
 
 async function querySubtitleDatabase(payload) {
@@ -1624,7 +1470,7 @@ async function querySubtitleDatabase(payload) {
   if (!body) return;
   body.replaceChildren();
   if (res.found) {
-    body.appendChild(renderWordCard(res.data));
+    body.appendChild(VoxelyreWordCard.renderWordCard(res.data, { onSpeak: playPronunciation }));
     setStatus(`查词完成：${text}`);
   } else {
     const status = document.createElement("div");
@@ -1634,6 +1480,22 @@ async function querySubtitleDatabase(payload) {
     setStatus(status.textContent);
   }
   if (multi) body.appendChild(renderAiExplain({ text, context: payload.context || "", seq }));
+
+  const data = res.found && res.data && typeof res.data === "object" ? { ...res.data } : {};
+  delete data.tried;
+  // 收藏记录同时保留词典原始数据（dict）和之后的 AI 解释（ai），回顾时按同样式渲染
+  currentWordFavorite = {
+    text,
+    word: data.word || text,
+    translation: Array.isArray(data.translation) ? data.translation : [],
+    definition: Array.isArray(data.definition) ? data.definition : [],
+    source: data.source || "",
+    context: payload.context || payload.text || "",
+    pageUrl: location.href,
+    videoTime: Number.isFinite(Number(payload.start)) ? Math.round(Number(payload.start)) : null,
+    dict: data,
+  };
+  refreshWordFavoriteState(seq, text);
   positionWordExplainPanel();
 }
 

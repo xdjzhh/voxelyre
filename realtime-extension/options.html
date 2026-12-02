@@ -1,26 +1,138 @@
 <!DOCTYPE html>
-<html>
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="light">
+  <title>Voxelyre 设置</title>
   <link rel="stylesheet" href="options.css">
 </head>
 <body>
-  <main class="settings-shell">
-    <div class="eyebrow">VOXELYRE</div>
-    <h1>Voxelyre 扩展设置</h1>
-    <p class="subtitle">连接设置会应用到下一次 ASR 会话。</p>
-    <section class="settings-card">
-      <label for="asr">远程 ASR WebSocket</label>
-      <input id="asr" type="url" placeholder="ws://127.0.0.1/asr/ws">
-      <p>例如：<code>ws://127.0.0.1/asr/ws</code></p>
-      <div class="actions">
-        <button id="save" class="primary">保存设置</button>
-        <span id="status" role="status"></span>
+  <header class="topbar">
+    <div class="brand">
+      <img class="brand-logo" src="icons/voxelyre-32.png" alt="">
+      <span class="brand-name">Voxelyre</span>
+      <span id="appVersion" class="brand-version"></span>
+    </div>
+    <span class="topbar-note">所有设置与收藏仅保存在本机</span>
+  </header>
+
+  <div class="layout">
+    <nav class="side-nav" aria-label="设置导航">
+      <p class="nav-group">基本设置</p>
+      <a class="nav-item is-active" href="#section-asr">字幕识别</a>
+      <a class="nav-item" href="#section-favorites">收藏</a>
+      <a class="nav-item" href="review.html">收藏回顾</a>
+      <a class="nav-item" href="#section-io">导入/导出</a>
+      <a class="nav-item" href="#section-about">关于</a>
+    </nav>
+
+    <main class="content">
+      <div class="content-head">
+        <h1>基本设置</h1>
       </div>
-    </section>
-  </main>
+
+      <section id="section-asr" class="panel">
+        <h2>字幕识别</h2>
+        <div class="row">
+          <div class="row-text">
+            <label for="rtMode">字幕来源</label>
+            <p>三种方案互斥，切换时会关闭旧流并建立新的字幕会话。</p>
+          </div>
+          <select id="rtMode" class="control-select" aria-label="字幕来源">
+            <option value="local">内置模型</option>
+            <option value="ws">远程 WS</option>
+            <option value="web">网站字幕</option>
+          </select>
+        </div>
+        <div class="row row-stack">
+          <div class="row-text">
+            <label for="asr">远程 ASR 地址</label>
+            <p>仅“远程 WS”方案使用，保存后应用到下一次 ASR 会话。例如：<code>ws://127.0.0.1/asr/ws</code></p>
+          </div>
+          <div class="control-group">
+            <input id="asr" class="control-input" type="url" placeholder="ws://127.0.0.1/asr/ws" spellcheck="false">
+            <button id="saveAsr" class="primary-button" type="button">保存</button>
+          </div>
+        </div>
+        <p id="asrStatus" class="row-status" role="status"></p>
+      </section>
+
+      <section id="section-favorites" class="panel">
+        <h2>收藏</h2>
+        <div class="row">
+          <div class="row-text">
+            <label>选择收藏保存文件</label>
+            <p>在系统弹窗里选定位置和文件名。之后每次收藏或取消收藏，都会自动把最新列表写入这个文件。</p>
+          </div>
+          <button id="pickFavoritesFile" class="primary-button" type="button">选择收藏保存文件</button>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label>当前文件</label>
+            <p id="favoritesFileStatus">尚未选择文件</p>
+          </div>
+          <div class="control-group">
+            <button id="regrantFile" class="ghost-button" type="button" hidden>重新授权</button>
+            <button id="forgetFile" class="ghost-button" type="button" hidden>取消关联</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label>已收藏</label>
+            <p id="favoritesCount">0 条</p>
+          </div>
+          <a class="ghost-button" href="review.html">查看收藏回顾</a>
+        </div>
+        <p id="favoritesStatus" class="row-status" role="status"></p>
+      </section>
+
+      <section id="section-io" class="panel">
+        <h2>导入 / 导出</h2>
+        <div class="row">
+          <div class="row-text">
+            <label>导出</label>
+            <p>JSON 为完整备份，可在本页重新导入；CSV 可导入 Anki、Excel 等工具。</p>
+          </div>
+          <div class="control-group">
+            <button id="exportJson" class="ghost-button" type="button">导出 JSON</button>
+            <button id="exportCsv" class="ghost-button" type="button">导出 CSV</button>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label>导入</label>
+            <p>选择本页导出的 JSON 文件，与现有收藏重复的词条会自动跳过。</p>
+          </div>
+          <div class="control-group">
+            <button id="importJson" class="ghost-button" type="button">导入 JSON</button>
+            <input id="importFile" type="file" accept=".json,application/json" hidden>
+          </div>
+        </div>
+        <p id="ioStatus" class="row-status" role="status"></p>
+      </section>
+
+      <section id="section-about" class="panel">
+        <h2>关于</h2>
+        <div class="row">
+          <div class="row-text">
+            <label>Voxelyre</label>
+            <p id="aboutVersion"></p>
+          </div>
+        </div>
+        <div class="row">
+          <div class="row-text">
+            <label>数据存放</label>
+            <p>收藏保存在浏览器本地存储中，不会上传到服务器。卸载扩展会清除本地数据，建议定期导出备份。</p>
+          </div>
+        </div>
+      </section>
+
+      <footer class="page-footer">Voxelyre · 仅本地显示与处理</footer>
+    </main>
+  </div>
+
   <script src="gateway-config.js"></script>
+  <script src="favorites-sync.js"></script>
   <script src="options.js"></script>
 </body>
 </html>
