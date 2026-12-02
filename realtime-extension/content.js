@@ -547,7 +547,6 @@ async function startTalkSession() {
         type: "session.start",
         forceNew: talkForceNewOnStart,
         sampleRate: 16000,
-        instructions: "你是当前视频场景下的口语练习助手，请围绕当前视频内容和用户进行自然对话。",
         modalities: ["text", "audio"],
         inputAudioTranscription: true,
       });

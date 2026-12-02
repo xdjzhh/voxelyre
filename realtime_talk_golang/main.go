@@ -33,6 +33,7 @@ type config struct {
 	maxSession                                                            time.Duration
 	maxAudio                                                              int
 	maxActive                                                             int
+	silenceMs                                                             int
 }
 
 func getenv(name, fallback string) string {
@@ -77,12 +78,17 @@ func loadConfig() config {
 	if seconds < 0 {
 		seconds = 0
 	}
+	// 用户停话后保持静音多久才判定“说完了”。Qwen 的取值范围是 [200, 6000]，默认 800 对句中停顿太敏感。
+	silenceMs, _ := strconv.Atoi(getenv("QWEN_REALTIME_SILENCE_MS", "1500"))
+	if silenceMs < 200 || silenceMs > 6000 {
+		silenceMs = 1500
+	}
 	return config{
 		host: getenv("REALTIME_TALK_HOST", "127.0.0.1"), port: getenv("REALTIME_TALK_PORT", "8780"),
 		model: getenv("QWEN_REALTIME_MODEL", defaultModel), region: getenv("QWEN_REALTIME_REGION", "cn-beijing"),
 		workspace: strings.TrimSpace(os.Getenv("QWEN_WORKSPACE_ID")), apiKey: strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY")),
 		sharedToken: strings.TrimSpace(os.Getenv("REALTIME_TALK_SHARED_TOKEN")), adminToken: strings.TrimSpace(os.Getenv("REALTIME_TALK_ADMIN_TOKEN")),
-		maxSession: time.Duration(seconds) * time.Second, maxAudio: maxAudio, maxActive: maxActive,
+		maxSession: time.Duration(seconds) * time.Second, maxAudio: maxAudio, maxActive: maxActive, silenceMs: silenceMs,
 	}
 }
 
@@ -108,7 +114,7 @@ func newRealtimeSessionID() string {
 
 func jsonText(v any) []byte { data, _ := json.Marshal(v); return data }
 
-func buildSessionUpdate(start map[string]any) map[string]any {
+func buildSessionUpdate(c config, start map[string]any) map[string]any {
 	modalities := []string{"text", "audio"}
 	if raw, ok := start["modalities"].([]any); ok {
 		modalities = modalities[:0]
@@ -122,15 +128,30 @@ func buildSessionUpdate(start map[string]any) map[string]any {
 		}
 	}
 	voice := getenv("QWEN_REALTIME_VOICE", "longanqian_v3.1")
-	instructions := "You are a speaking-practice assistant for the current video. Have a natural conversation with the user about the video."
-	/*
-		instructions := "你是当前视频场景下的口语练习助手，请围绕当前视频内容和用户进行自然对话。"
-	*/
-	if value, ok := start["instructions"].(string); ok && strings.TrimSpace(value) != "" {
-		instructions = value
-	}
-	// smart_turn_v2 is Qwen-Audio-Realtime's interruptible turn mode.
-	turn := map[string]any{"type": "smart_turn_v2"}
+	// 提示词只在这里维护，不接受扩展端传入，保证改完重建容器即可生效
+	instructions := `你是 Voxelyre 视频学习工具里的英语口语陪练，正在和一位看视频的学习者语音对话。
+
+你的目标：陪学习者用英语聊这部视频的内容，鼓励他多开口，让对话自然、轻松地进行下去。
+
+对话规则：
+1. 始终用英语回答，使用日常口语，词汇难度适合中级学习者，约 CET-4 水平。
+2. 每次回答控制在 1 到 3 句，总长度不超过 50 个词，像面对面聊天一样简短。
+3. 每次只问一个问题，问完就停下来等学习者回答，不要一次问多个问题。
+4. 学习者用中文说话时，仍然用英语回答，并温和地提醒他试着用英语表达。
+5. 学习者说错时，先回应他表达的意思，再用一句话给出更自然的说法，每次最多纠正 1 处。
+6. 学习者卡住、长时间停顿或只说了半个句子时，耐心等待，不要替他把话说完，也不要急着换话题。
+7. 不要主动长篇讲解语法或词汇，除非学习者明确提问；讲解时也保持在 3 句以内。
+
+表达方式（你的回答会被转成语音朗读）：
+8. 只输出要朗读的口语内容，不要使用标题、列表、引号、括号、表情符号或任何符号标记。
+9. 不要读出数字编号，不要出现“首先、其次、最后”这类书面结构。
+10. 不要重复学习者刚说过的话，也不要每次都以“Great!”之类的夸奖开头。
+
+关于视频：
+11. 你看不到视频画面，也不要说自己“看不到视频”。通过提问引导学习者讲述视频内容，例如问他看到了什么、喜欢哪个部分、为什么。`
+	// 用 server_vad 按静音时长判定用户说完，取值 [200, 6000]。实测原来的 smart_turn_v2 约 0.4 秒的停顿就会抢话。
+	// 注意该模型不支持 semantic_vad；客户端需持续发送音频帧（含静音），VAD 才能判定说话结束。
+	turn := map[string]any{"type": "server_vad", "silence_duration_ms": c.silenceMs}
 	session := map[string]any{"modalities": modalities, "voice": voice, "instructions": instructions, "turn_detection": turn, "input_audio_format": "pcm", "output_audio_format": "pcm"}
 	if value, ok := start["inputAudioTranscription"].(bool); !ok || value {
 		session["input_audio_transcription"] = map[string]any{}
@@ -351,7 +372,7 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 		_ = browser.Close()
 		return
 	}
-	s := &session{realtimeSessionID: newRealtimeSessionID(), browser: browser, pending: jsonText(buildSessionUpdate(start)), closed: make(chan struct{}), created: time.Now()}
+	s := &session{realtimeSessionID: newRealtimeSessionID(), browser: browser, pending: jsonText(buildSessionUpdate(c, start)), closed: make(chan struct{}), created: time.Now()}
 	if !reg.add(s) {
 		sendError(browser, "realtime-talk is at capacity", "capacity")
 		_ = browser.Close()
