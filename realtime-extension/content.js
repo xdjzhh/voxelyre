@@ -80,6 +80,7 @@ let talkAudioContext = null;
 let talkWorkletNode = null;
 let talkPlaybackTime = 0;
 const talkPlaybackSources = new Set();
+let talkPendingAudio = [];
 let realtimeTalkSessionId = null;
 let talkReady = false;
 let talkClosing = false;
@@ -87,6 +88,7 @@ let talkExpectedClose = false;
 let talkSessionStartSent = false;
 let talkCloseWaiter = null;
 let talkForceNewOnStart = false;
+let talkMode = "context";
 let talkAudioChunks = 0;
 let talkAudioBytes = 0;
 let talkBlockedAudioChunks = 0;
@@ -329,7 +331,11 @@ function talkMicErrorMessage(error) {
 }
 
 function playTalkPcm16(base64, sampleRate = 24000) {
-  if (!base64 || !talkAudioContext || talkAudioContext.state === "closed") return;
+  // 模型会在连接后立刻说开场白，此时麦克风和音频上下文可能还没准备好：先缓存，就绪后补播
+  if (!talkAudioContext || talkAudioContext.state === "closed") {
+    if (talkPendingAudio.length < 60) talkPendingAudio.push({ base64, sampleRate });
+    return;
+  }
   const pcm = decodeTalkPcm16(base64);
   if (!pcm.length) return;
   const buffer = talkAudioContext.createBuffer(1, pcm.length, sampleRate);
@@ -351,6 +357,7 @@ function stopTalkPlayback() {
     try { source.disconnect(); } catch (_error) {}
   }
   talkPlaybackSources.clear();
+  talkPendingAudio = [];
   if (talkAudioContext) talkPlaybackTime = talkAudioContext.currentTime;
   else talkPlaybackTime = 0;
 }
@@ -543,10 +550,15 @@ async function startTalkSession() {
       const stop = dialog.querySelector(".rt-talk-stop");
       if (stop) stop.disabled = true;
     });
+    await loadTalkMode();
     port.postMessage({
         type: "session.start",
         forceNew: talkForceNewOnStart,
         sampleRate: 16000,
+        mode: talkMode,
+        videoContext: talkMode === "context" ? buildTalkVideoContext() : "",
+      // 到目前为止的全部字幕：中继在会话开始时用它生成一次视频概要
+      videoTranscript: talkMode === "context" ? buildTalkVideoTranscript() : "",
         modalities: ["text", "audio"],
         inputAudioTranscription: true,
       });
@@ -580,6 +592,9 @@ async function startTalkSession() {
     talkAudioContext = new AudioContext();
     await talkAudioContext.resume();
     talkLog("audio context ready", { sampleRate: talkAudioContext.sampleRate, state: talkAudioContext.state });
+    const pendingAudio = talkPendingAudio;
+    talkPendingAudio = [];
+    pendingAudio.forEach((item) => playTalkPcm16(item.base64, item.sampleRate));
     await talkAudioContext.audioWorklet.addModule(chrome.runtime.getURL("talk-pcm-worklet.js"));
     if (!talkPort || talkExpectedClose || dialog.hidden) {
       await stopTalkSession("dialog_hidden", "面板已关闭");
@@ -646,6 +661,10 @@ function createTalkPanel() {
         <button class="rt-talk-close" type="button" aria-label="关闭实时对话面板">×</button>
       </div>
     </div>
+    <div class="rt-talk-mode" role="radiogroup" aria-label="对话模式">
+      <button class="rt-talk-mode-option is-active" type="button" role="radio" aria-checked="true" data-talk-mode="context" title="开始对话时把视频标题和最近的字幕发给模型">上下文对话</button>
+      <button class="rt-talk-mode-option" type="button" role="radio" aria-checked="false" data-talk-mode="chat" title="不发送视频内容，自由闲聊">闲聊</button>
+    </div>
     <div class="rt-talk-state">
       <span class="rt-talk-state-meta"><span class="rt-talk-state-dot"></span><span class="rt-talk-state-text">等待连接</span></span>
       <button class="rt-talk-stop" type="button" disabled>停止</button>
@@ -661,6 +680,16 @@ function createTalkPanel() {
     <div class="rt-talk-panel-footer">WebSocket · 实时语音对话</div>
   `;
   document.body.appendChild(talkPanel);
+  talkPanel.querySelectorAll("[data-talk-mode]").forEach((option) => {
+    option.addEventListener("click", () => {
+      if (option.dataset.talkMode === talkMode) return;
+      talkModePickedByUser = true;
+      setTalkMode(option.dataset.talkMode);
+      // 模式在会话建立时确定（是否发送上下文、用哪套提示词），切换后重连才生效
+      if (talkPort || talkStream || talkAudioContext) void restartTalkSession();
+    });
+  });
+  void loadTalkMode();
   talkPanel.querySelector(".rt-talk-refresh").addEventListener("click", () => {
     void restartTalkSession();
   });
@@ -691,6 +720,87 @@ function toggleTalkPanel() {
   } else {
     void stopTalkSession("dialog_close");
   }
+}
+
+// 实时对话模式："context"（发送视频上下文）| "chat"（闲聊，不发送），由中继按模式选择提示词
+const TALK_MODE_KEY = "talkMode";
+// 上下文对话发送给模型的字幕范围：当前播放位置之前这么多个秒
+const TALK_CONTEXT_SECONDS = 180;
+const TALK_CONTEXT_MAX_CUES = 60;
+const TALK_CONTEXT_MAX_CHARS = 4000;
+const TALK_TRANSCRIPT_MAX_CHARS = 60000;
+let talkModeLoaded = null;
+let talkModePickedByUser = false;
+
+function setTalkMode(mode) {
+  talkMode = mode === "chat" ? "chat" : "context";
+  talkPanel?.querySelectorAll("[data-talk-mode]").forEach((option) => {
+    const active = option.dataset.talkMode === talkMode;
+    option.classList.toggle("is-active", active);
+    option.setAttribute("aria-checked", String(active));
+  });
+  try { void chrome.storage.local.set({ [TALK_MODE_KEY]: talkMode }); } catch (_error) {}
+}
+
+function loadTalkMode() {
+  if (!talkModeLoaded) {
+    talkModeLoaded = (async () => {
+      let stored = null;
+      try { stored = (await chrome.storage.local.get(TALK_MODE_KEY))[TALK_MODE_KEY]; } catch (_error) {}
+      if (talkPanel && !talkModePickedByUser) setTalkMode(stored === "chat" ? "chat" : "context");
+    })();
+  }
+  return talkModeLoaded;
+}
+
+// 上下文对话可用的字幕来源：网站字幕模式下用整份字幕，其他模式下用已识别的字幕历史
+function talkCues() {
+  if (currentMode === "web" && Array.isArray(webCues)) return webCues;
+  return transcriptState && Array.isArray(transcriptState.historyRecords) ? transcriptState.historyRecords : [];
+}
+
+// 拼出“上下文对话”要发给模型的视频信息：标题、当前播放位置、之前几分钟的字幕原文。
+function buildTalkVideoContext() {
+  const now = Number(videoEl?.currentTime);
+  const cues = talkCues();
+  const lines = [];
+  if (Number.isFinite(now)) {
+    for (let i = cues.length - 1; i >= 0 && lines.length < TALK_CONTEXT_MAX_CUES; i -= 1) {
+      const cue = cues[i];
+      const start = Number(cue.start);
+      const text = String(cue.text || "").trim();
+      // 只取当前播放位置之前的字幕；识别模式下时间可能有偏差，放宽 2 秒
+      if (!text || start > now + 2 || start < now - TALK_CONTEXT_SECONDS) continue;
+      lines.push(text);
+    }
+    lines.reverse();
+  }
+  const title = document.title.replace(/\s*[-–—_]\s*(YouTube|bilibili|哔哩哔哩.*)\s*$/i, "").trim();
+  let context = `视频标题：${title || "未知"}`;
+  if (Number.isFinite(now)) context += `\n当前播放位置：${formatTime(now)}`;
+  if (lines.length) context += `\n最近 ${Math.min(TALK_CONTEXT_SECONDS, Math.round(now))} 秒内的字幕（按时间顺序）：\n${lines.join("\n")}`;
+  if (context.length > TALK_CONTEXT_MAX_CHARS) context = context.slice(0, TALK_CONTEXT_MAX_CHARS) + "…";
+  talkLog("video context built", { mode: currentMode, cueCount: lines.length, chars: context.length });
+  return context;
+}
+
+// 到目前为止的全部字幕（按时间顺序），只用于让中继生成视频概要，不直接进提示词
+function buildTalkVideoTranscript() {
+  const now = Number(videoEl?.currentTime);
+  const lines = [];
+  let chars = 0;
+  const cues = talkCues();
+  for (let i = cues.length - 1; i >= 0; i -= 1) {
+    const cue = cues[i];
+    const text = String(cue?.text || "").trim();
+    // 网站字幕包含整片内容，只取当前播放位置之前的
+    if (!text || (Number.isFinite(now) && Number(cue.start) > now + 2)) continue;
+    lines.push(text);
+    chars += text.length + 1;
+    if (chars >= TALK_TRANSCRIPT_MAX_CHARS) break;
+  }
+  talkLog("video transcript built", { mode: currentMode, cueCount: lines.length, chars });
+  return lines.reverse().join("\n");
 }
 
 async function restartTalkSession() {

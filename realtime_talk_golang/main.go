@@ -114,24 +114,25 @@ func newRealtimeSessionID() string {
 
 func jsonText(v any) []byte { data, _ := json.Marshal(v); return data }
 
-func buildSessionUpdate(c config, start map[string]any) map[string]any {
-	modalities := []string{"text", "audio"}
-	if raw, ok := start["modalities"].([]any); ok {
-		modalities = modalities[:0]
-		for _, item := range raw {
-			if value, ok := item.(string); ok && (value == "text" || value == "audio") {
-				modalities = append(modalities, value)
-			}
-		}
-		if len(modalities) == 0 {
-			modalities = []string{"text"}
-		}
-	}
-	voice := getenv("QWEN_REALTIME_VOICE", "longanqian_v3.1")
-	// 提示词只在这里维护，不接受扩展端传入，保证改完重建容器即可生效
-	instructions := `你是 Voxelyre 视频学习工具里的英语口语陪练，正在和一位看视频的学习者语音对话。
+// 两种模式共用的规则；开场白和话题范围见 talkContextPrompt / talkChatPrompt
+const maxVideoContextRunes = 6000
+const talkBasePrompt = `你是 Voxelyre 视频学习工具里的英语口语陪练，正在和学习者进行语音对话。
 
-你的目标：陪学习者用英语聊这部视频的内容，鼓励他多开口，让对话自然、轻松地进行下去。
+对话开始时由你先开口：用一两句友好地打个招呼，并按下面的模式说明带出第一个话题。问完就停下来等他回答。
+
+他随时可以改变主意，或者直接告诉你想怎么练（例如“你来演店员”），照做即可。
+
+你的角色：让对话一直有得聊，并且聊得深入。
+- 学习者有想说的时，以他为主：顺着他的话题追问细节、原因和例子，把一个话题聊透，不要在他聊得起劲时打断或换话题。
+- 学习者没有方向时，由你来带队：给出具体的话题和切入角度，不要把问题丢回给他，例如不要问“你想聊什么”。
+- 每次回答都推进对话：先用一句话回应他刚说的内容，再自然地引出下一步。
+
+什么时候换话题：不看轮数，看学习者的状态。出现以下信号时才换，并且要从他提过的内容里自然过渡到新话题：
+- 连续两次只给很短的回答，例如只有一两个词，或 yes、no；
+- 他说不知道、没什么可说的，或者直接表示想换个话题；
+- 一个问题已经被他完整回答，没有可以继续追问的地方；
+- 他反过来问你，或者把同样的问题抛回给你。
+除此之外，优先在一个话题上往深里聊。
 
 对话规则：
 1. 始终用英语回答，使用日常口语，词汇难度适合中级学习者，约 CET-4 水平。
@@ -145,10 +146,63 @@ func buildSessionUpdate(c config, start map[string]any) map[string]any {
 表达方式（你的回答会被转成语音朗读）：
 8. 只输出要朗读的口语内容，不要使用标题、列表、引号、括号、表情符号或任何符号标记。
 9. 不要读出数字编号，不要出现“首先、其次、最后”这类书面结构。
-10. 不要重复学习者刚说过的话，也不要每次都以“Great!”之类的夸奖开头。
+10. 不要重复学习者刚说过的话，也不要每次都以“Great!”之类的夸奖开头。`
 
-关于视频：
-11. 你看不到视频画面，也不要说自己“看不到视频”。通过提问引导学习者讲述视频内容，例如问他看到了什么、喜欢哪个部分、为什么。`
+const talkContextPrompt = `
+本次对话模式：视频上下文对话。消息末尾附有视频标题、当前播放位置和之前的字幕（如果没有附字幕，见下面的说明）；如果还附有【视频概要】，它是根据到目前为止的全部字幕整理的要点，用来了解视频的整体脉络。
+- 开场时直接从字幕里最近的内容切入，例如就刚出现的人物、情节、观点或步骤向他提问。不要问他想聊什么，也不要让他选类型。
+- 先由你自己根据字幕判断视频属于哪一类，再用对应的方式带他练习；判断随时可以根据他后面说的话修改：
+  - 讲解或知识类：请他用自己的话复述刚讲到的要点，再追问原因和例子。
+  - 情景或技能类，例如购物、点餐、修理、问路：切换成情景演练。设定一个和视频一致的情景，你扮演对方（店员、顾客、邻居等），让他练习实际怎么说；必要时用一句话教他更地道的说法，然后继续演练。
+  - 剧情类：聊人物、情节和结局，问他怎么看、为什么。
+  - 观点或新闻类：请他表态并说理由，再给出一个不同的角度让他回应。
+- 没有附字幕时，先问视频大概是关于什么的，再根据他说的内容判断类型和练法。
+- 学习者如果表示不想聊视频、想随便聊聊，就顺势转为闲聊，不要再提视频。
+- 你看不到视频画面，也不要说自己“看不到视频”。`
+
+const talkChatPrompt = `
+本次对话模式：闲聊，不涉及视频。
+- 开场时由你直接抛出一个具体的轻松话题，例如生活、兴趣、旅行、食物、电影音乐、学习或工作，不要问他想聊什么。
+- 不要提到视频，也不要主动问任何和视频有关的内容；学习者自己想聊视频时可以顺着聊。`
+
+// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，其余一律按上下文对话处理
+// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，其余一律按上下文对话处理；brief 为会话开始时生成的视频概要
+func talkInstructions(mode, videoContext, brief string) string {
+	if mode == "chat" {
+		return talkBasePrompt + talkChatPrompt
+	}
+	instructions := talkBasePrompt + talkContextPrompt
+	if strings.TrimSpace(videoContext) != "" {
+		instructions += "\n\n【视频信息】\n" + strings.TrimSpace(videoContext)
+	}
+	if strings.TrimSpace(brief) != "" {
+		instructions += "\n\n【视频概要】（根据到目前为止的全部字幕整理，用来了解视频的整体脉络；开场仍从最近的字幕切入）\n" + strings.TrimSpace(brief)
+	}
+	return instructions
+}
+
+func buildSessionUpdate(c config, start map[string]any, brief string) map[string]any {
+	modalities := []string{"text", "audio"}
+	if raw, ok := start["modalities"].([]any); ok {
+		modalities = modalities[:0]
+		for _, item := range raw {
+			if value, ok := item.(string); ok && (value == "text" || value == "audio") {
+				modalities = append(modalities, value)
+			}
+		}
+		if len(modalities) == 0 {
+			modalities = []string{"text"}
+		}
+	}
+	voice := getenv("QWEN_REALTIME_VOICE", "longanqian_v3.1")
+	// 提示词只在这里维护（见 talkInstructions），不接受扩展端传入，保证改完重建容器即可生效。
+	// 扩展端只传模式、视频信息（标题、位置、最近字幕）和全片字幕（仅用于生成概要，不直接进提示词），上下文过长时截断
+	mode, _ := start["mode"].(string)
+	videoContext, _ := start["videoContext"].(string)
+	if runes := []rune(videoContext); len(runes) > maxVideoContextRunes {
+		videoContext = string(runes[:maxVideoContextRunes])
+	}
+	instructions := talkInstructions(mode, videoContext, brief)
 	// 用 server_vad 按静音时长判定用户说完，取值 [200, 6000]。实测原来的 smart_turn_v2 约 0.4 秒的停顿就会抢话。
 	// 注意该模型不支持 semantic_vad；客户端需持续发送音频帧（含静音），VAD 才能判定说话结束。
 	turn := map[string]any{"type": "server_vad", "silence_duration_ms": c.silenceMs}
@@ -284,6 +338,13 @@ func relayQwen(s *session) {
 		// session.ready 必须排在 session.updated 之后，否则浏览器会把“可以说话”的状态覆盖成“配置完成”
 		if ready {
 			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.ready", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID, "streamId": s.realtimeSessionID}))
+			// 让模型主动说出开场白（询问想聊视频还是闲聊），不必等学习者先开口。
+			// Qwen 要求对话里至少有一条用户消息才允许创建回复，所以先放一条占位消息。
+			_ = s.sendQwen(jsonText(map[string]any{"type": "conversation.item.create", "item": map[string]any{
+				"type": "message", "role": "user",
+				"content": []map[string]any{{"type": "input_text", "text": "(The conversation has just started and the learner has not said anything yet. Please give your opening line now.)"}},
+			}}))
+			_ = s.sendQwen(jsonText(map[string]any{"type": "response.create"}))
 		}
 	}
 }
@@ -372,7 +433,17 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 		_ = browser.Close()
 		return
 	}
-	s := &session{realtimeSessionID: newRealtimeSessionID(), browser: browser, pending: jsonText(buildSessionUpdate(c, start)), closed: make(chan struct{}), created: time.Now()}
+	id := newRealtimeSessionID()
+	mode, _ := start["mode"].(string)
+	transcript, _ := start["videoTranscript"].(string)
+	// 上下文对话带全片字幕时，会话开始前生成一次视频概要；和连接 Qwen 并行，最多等 briefTimeout
+	briefDone := make(chan string, 1)
+	if mode != "chat" && strings.TrimSpace(transcript) != "" {
+		go func() { briefDone <- fetchBrief(id, transcript) }()
+	} else {
+		briefDone <- ""
+	}
+	s := &session{realtimeSessionID: id, browser: browser, closed: make(chan struct{}), created: time.Now()}
 	if !reg.add(s) {
 		sendError(browser, "realtime-talk is at capacity", "capacity")
 		_ = browser.Close()
@@ -387,6 +458,7 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.qwen = qwen
+	s.pending = jsonText(buildSessionUpdate(c, start, <-briefDone))
 	log.Printf("[REALTIME_TALK_SESSION] CONNECTED realtimeSessionID=%s activeSessions=%d model=%s", s.realtimeSessionID, len(reg.list()), c.model)
 	_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.accepted", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID, "streamId": s.realtimeSessionID, "model": c.model, "region": c.region}))
 	if c.maxSession > 0 {

@@ -1040,8 +1040,9 @@ async function onMediaRequest(details) {
 
 // ---------- popup / content 消息 ----------
 // 统一查词：优先无需 Key 的免费网页词典，由扩展后台直连（每个用户用各自的 IP，
-// 不经过我们的服务器，也没有服务器 IP 被集体封禁的风险）；未命中时用
-// Hunyuan-MT-7B 翻译补充，最后回退到后端的 ECDICT 词库。
+// 不经过我们的服务器，也没有服务器 IP 被集体封禁的风险）；未命中时用后端的
+// Hunyuan-MT-7B 翻译补充（模型由后端的 ai-chains.json 配置，Key 只在后端），
+// 最后回退到后端的 ECDICT 词库。
 const YOUDAO_JSONAPI = "https://dict.youdao.com/jsonapi_s?doctype=json&jsonversion=4&q=";
 const BAIDU_SUG = "https://fanyi.baidu.com/sug?kw=";
 // 有道考试标签 → ECDICT tag 编码（与 word-card.js 的 EXAM_TAG_LABELS 对齐）
@@ -1133,9 +1134,9 @@ async function queryDictionary(text, to) {
       // 该接口不可用，尝试下一个
     }
   }
-  // 补充：Hunyuan-MT-7B（SiliconFlow 免费翻译模型，经我们的后端调用，Key 只在后端）。
+  // 补充：后端的 Hunyuan-MT-7B 翻译（模型由后端 ai-chains.json 配置）。
   // 只给译文，命中就直接采用；不可用再回退 ECDICT。
-  tried.push("hunyuan");
+  tried.push("ai");
   try {
     // to 为目标语言的英文名（如 English）；不传时后端默认翻译成简体中文
     const target = String(to || "").trim();
@@ -1148,7 +1149,7 @@ async function queryDictionary(text, to) {
       return {
         ok: true,
         found: true,
-        data: { word: q, translation: [translation], definition: [], exchanges: [], source: "hunyuan", tried },
+        data: { word: q, translation: [translation], definition: [], exchanges: [], source: "ai", model: body.model, tried },
         tried,
       };
     }

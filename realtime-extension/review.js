@@ -3,7 +3,8 @@ const $ = (id) => document.getElementById(id);
 const fileSync = globalThis.VoxelyreFileSync;
 const wordCard = globalThis.VoxelyreWordCard;
 const speaker = wordCard.createSpeaker();
-const DICT_SOURCE_LABELS = { youdao: "有道词典", baidu: "百度词典", hunyuan: "Hunyuan 翻译", ecdict: "ECDICT" };
+// hunyuan 是旧版收藏记录里的来源标记，保留兼容
+const DICT_SOURCE_LABELS = { youdao: "有道词典", baidu: "百度词典", ai: "AI 翻译", hunyuan: "Hunyuan 翻译", ecdict: "ECDICT" };
 let reviewFavorites = [];
 
 $("appVersion").textContent = chrome.runtime.getManifest().version;

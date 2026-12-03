@@ -26,18 +26,17 @@ services:
       MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
       MINIO_BUCKET: ${MINIO_BUCKET:-language-resources}
 
-      # AI 解释（OpenAI 兼容接口，默认智谱 glm-4-flash 系列，免费）。
-      # Key 只放在 .env，不写入代码仓库。
-      API_KEY: ${API_KEY:-${API_KEY:-}}
-      BASE_URL: ${BASE_URL:-https://open.bigmodel.cn/api/paas/v4}
-      MODEL: ${MODEL:-glm-4-flash-250414}
-      # 兜底：主模型不可用时依次尝试 SiliconFlow 的免费小模型（逗号分隔）。
-      FALLBACK_API_KEY: ${FALLBACK_API_KEY:-}
-      FALLBACK_BASE_URL: ${FALLBACK_BASE_URL:-https://api.siliconflow.cn/v1}
-      FALLBACK_MODELS: ${FALLBACK_MODELS:-THUDM/GLM-4-9B-0414,Qwen/Qwen3-8B}
-      # 提示词从挂载的文件读取：改完只需 docker compose restart backend，不用重新 build。
+      # AI 模型链（划词解释 explain、纯翻译 translate）由挂载的 ai-chains.json 决定，文件里用 ${变量名} 引用下面的 Key。
+      # Key 按厂商命名，只放在 .env，不写入代码仓库。
+      ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
+      GUIJI_API_KEY: ${GUIJI_API_KEY:-}
+      TIANYI_API_KEY: ${TIANYI_API_KEY:-}
+      # 同一平台有多把 Key 时，直接在上面的变量里用逗号分隔（GUIJI_API_KEY=key1,key2,...），不用加新变量。
+      # 模型链和提示词都从挂载的文件读取：改完即生效，不用重新 build。
+      AI_CHAINS_PATH: /app/ai-chains.json
       AI_PROMPT_PATH: file:/app/prompts/zhipu-selection-system.txt
     volumes:
+      - ../ai-chains.json:/app/ai-chains.json:ro
       - ./LanguageResourcesBackend/src/main/resources/prompts:/app/prompts:ro
     depends_on:
       postgres:

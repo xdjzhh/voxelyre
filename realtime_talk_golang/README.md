@@ -62,6 +62,16 @@ Useful settings are `QWEN_REALTIME_MODEL`, `QWEN_REALTIME_REGION`,
 `REALTIME_TALK_MAX_SESSION_SECONDS`, and
 `REALTIME_TALK_MAX_AUDIO_FRAME_BYTES`.
 
+In context mode the browser may also send `videoTranscript` (the whole
+transcript up to the current position). The relay uses it once at session start
+to generate a video brief, appended to the instructions as `【视频概要】`. The
+models and their order come from the `brief` chain in `ai-chains.json` at the
+repository root (mounted read-only; path override `AI_CHAINS_PATH`). Each entry
+is `url` + `model` + `apiKey` (literal or `${ENV_NAME}`) plus an optional
+`params` object merged into the request body. The file is reloaded
+automatically when it changes. Each step has an 8 second timeout; if every
+step fails the session starts without a brief.
+
 `GET /health` reports active isolated sessions. The authenticated
 `DELETE /api/ws/sessions/{sessionId}` endpoint closes both the browser and
 Qwen connections, matching the Python relay's operational interface.

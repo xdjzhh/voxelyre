@@ -1,0 +1,30 @@
+{
+  "translate": {
+    "strategy": "random",
+    "cooldownSeconds": 60,
+    "models": [
+      { "url": "https://api.siliconflow.cn/v1", "model": "tencent/Hunyuan-MT-7B", "apiKey": ["${GUIJI_API_KEY}"] }
+    ]
+  },
+  "explain": {
+    "strategy": "random",
+    "cooldownSeconds": 60,
+    "models": [
+      { "url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash-250414", "apiKey": ["${ZHIPU_API_KEY}"] },
+      { "url": "https://api.siliconflow.cn/v1", "model": "THUDM/GLM-4-9B-0414", "apiKey": ["${GUIJI_API_KEY}"], "params": { "enable_thinking": false } },
+      { "url": "https://api.siliconflow.cn/v1", "model": "Qwen/Qwen3-8B", "apiKey": ["${GUIJI_API_KEY}"], "params": { "enable_thinking": false } },
+      { "url": "https://api.siliconflow.cn/v1", "model": "XingChenAGI/Xing4.1-Preview", "apiKey": ["${GUIJI_API_KEY}"], "params": { "enable_thinking": false } },
+      { "url": "https://api-maas.teleai.com.cn/v1", "model": "Xing4.1-Preview", "apiKey": ["${TIANYI_API_KEY}"], "params": { "thinking": { "type": "disabled" } } }
+    ]
+  },
+  "brief": {
+    "strategy": "random",
+    "cooldownSeconds": 60,
+    "models": [
+      { "url": "https://api.siliconflow.cn/v1", "model": "XingChenAGI/Xing4.1-Preview", "apiKey": ["${GUIJI_API_KEY}"], "params": { "enable_thinking": false } },
+      { "url": "https://api.siliconflow.cn/v1", "model": "THUDM/GLM-4-9B-0414", "apiKey": ["${GUIJI_API_KEY}"] },
+      { "url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash-250414", "apiKey": ["${ZHIPU_API_KEY}"] },
+      { "url": "https://api-maas.teleai.com.cn/v1", "model": "Xing4.1-Preview", "apiKey": ["${TIANYI_API_KEY}"], "params": { "thinking": { "type": "disabled" } } }
+    ]
+  }
+}

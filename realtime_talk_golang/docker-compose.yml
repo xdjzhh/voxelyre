@@ -7,6 +7,11 @@ services:
     container_name: realtime-talk-golang
     # API key 等敏感项通过 env_file 注入，绝不打进镜像
     env_file: .env
+    environment:
+      # 模型链（视频概要 brief）由挂载的 ai-chains.json 决定，文件里用 ${变量名} 引用 .env 里的 Key
+      AI_CHAINS_PATH: /app/ai-chains.json
+    volumes:
+      - ../ai-chains.json:/app/ai-chains.json:ro
     ports:
       - "8780:8780"
     restart: unless-stopped
