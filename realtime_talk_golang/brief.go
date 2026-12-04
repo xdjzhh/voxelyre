@@ -17,15 +17,22 @@ import (
 	"time"
 )
 
-// 视频概要（brief）：上下文对话开始时，用“到目前为止的全部字幕”一次性生成一份要点，
-// 让陪练在开场时就知道视频的整体脉络。只在会话开始时调用一次，不做周期性总结。
-// 用哪些模型，由 ai-chains.json 的 brief 链决定：每次请求从「模型 × Key」里随机挑一个开始，
-// 失败就换下一个；被限流（HTTP 429 / 1302 / 1305）的 Key 冷却一段时间，期间直接跳过。全部失败就不带概要。
-const briefSystemPrompt = "你是视频学习助手。请根据给出的视频字幕，用中文写一份简短的对话参考（不超过 200 字），包含：视频主题、目前讲到的要点（3 条以内）、可以和学习者讨论的 2 个具体角度。直接输出内容，不要标题和多余说明。"
+// 提示词里关于视频的内容（videoKnowledge）在上下文对话开始时生成一次，之后不再更新：
+// 到当前播放位置为止的字幕不超过 maxDirectTranscriptRunes 时，直接把字幕原文放进提示词；
+// 超过时先用 brief 链生成一份视频概要（不超过 maxBriefRunes），概要失败则退回最接近当前播放位置的那段字幕。
+// brief 链用哪些模型，由 ai-chains.json 决定：每次请求从「模型 × Key」里随机挑一个开始，
+// 失败就换下一个；被限流（HTTP 429 / 1302 / 1305）的 Key 冷却一段时间，期间直接跳过。
+const briefSystemPrompt = "你是视频学习助手。请根据给出的视频字幕，用中文写一份视频总结（不超过 1000 字），按视频讲解的顺序包含：视频主题、主要内容的要点、最后讲到的内容、可以和学习者讨论的 2 个具体角度。直接输出内容，不要标题和多余说明。"
 
-// 每一步的时限：概要只是锦上添花，不能让学习者等太久。按步计算而不是整条链共用，
-// 否则第一步慢一点就会把后面步骤的预算耗光，兜底模型实际上轮不到。
-const briefTimeout = 8 * time.Second
+// 字幕不超过这个长度（字符）时，原文直接进提示词，不调用模型
+const maxDirectTranscriptRunes = 4000
+
+// 视频概要的上限（字符）；模型写超了就截断。上限越大生成越慢，越容易超过每个目标的时限
+const maxBriefRunes = 1000
+
+// 概要的总时限：整条 brief 链共用，超过就直接退回字幕，不让学习者等太久。
+// 每个目标最多用剩余的时间，所以第一个目标慢一点时，后面的目标还能用剩下的时间。
+const briefTimeout = 30 * time.Second
 
 // 送入模型的字幕上限（字符）
 const maxBriefTranscriptRunes = 60000
@@ -254,7 +261,7 @@ func callBriefModel(ctx context.Context, candidate briefCandidate, transcript st
 		"model":       model.Model,
 		"messages":    []briefMessage{{Role: "system", Content: briefSystemPrompt}, {Role: "user", Content: transcript}},
 		"temperature": 0.3,
-		"max_tokens":  400,
+		"max_tokens":  2000,
 	}
 	for name, value := range model.Params {
 		body[name] = value
@@ -321,34 +328,97 @@ func errorCode(data briefResponse) string {
 	return strings.Trim(strings.TrimSpace(string(data.Error.Code)), `"`)
 }
 
-// cleanBrief 去掉模型可能加的 Markdown 加粗；去掉后为空视为失败
+// cleanBrief 去掉模型可能加的 Markdown 加粗，并截断到 maxBriefRunes；去掉后为空视为失败
 func cleanBrief(model, content string) (string, error) {
 	brief := strings.TrimSpace(strings.ReplaceAll(content, "**", ""))
 	if brief == "" {
 		return "", fmt.Errorf("%s: empty brief", model)
 	}
+	if runes := []rune(brief); len(runes) > maxBriefRunes {
+		// 省略号也算在上限里
+		brief = string(runes[:maxBriefRunes-1]) + "…"
+	}
 	return brief, nil
 }
 
-// fetchBrief 逐个尝试本次的候选目标，返回第一个成功的结果；全部失败返回空字符串
+// clipRunes 把过长的文本截到 limit 个字符以内：保留开头三分之二和结尾三分之一，中间用省略号连接
+func clipRunes(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	head, tail := limit*2/3, limit/3
+	kept := append([]rune{}, runes[:head]...)
+	kept = append(kept, '…')
+	return string(append(kept, runes[len(runes)-tail:]...))
+}
+
+// tailRunes 取文本的最后 limit 个字符；文本不长时原样返回
+func tailRunes(text string, limit int) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	return string(runes[len(runes)-limit:])
+}
+
+const transcriptBlock = "【视频字幕】（到当前播放位置为止的字幕原文，按时间顺序，越靠后越接近当前播放位置）\n"
+
+// videoKnowledge 返回追加到提示词里的视频内容（【视频字幕】或【视频概要】），没有字幕时返回空字符串。
+// 只在会话开始时调用一次：字幕短就放原文，长就放概要，概要失败时放最接近当前播放位置的那段字幕。
+// 日志只记录长度和选择结果，不输出提示词和字幕内容。
+func videoKnowledge(sessionID, transcript string) string {
+	started := time.Now()
+	text := strings.TrimSpace(transcript)
+	if text == "" {
+		return ""
+	}
+	transcriptRunes := len([]rune(text))
+	if transcriptRunes <= maxDirectTranscriptRunes {
+		log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=transcript transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxDirectTranscriptRunes)
+		return transcriptBlock + text
+	}
+	log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=brief transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxDirectTranscriptRunes)
+	if brief := fetchBrief(sessionID, text); brief != "" {
+		log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=brief briefRunes=%d waitMs=%d", sessionID[:8], len([]rune(brief)), time.Since(started).Milliseconds())
+		return "【视频概要】（根据到当前播放位置为止的全部字幕整理）\n" + brief
+	}
+	log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=transcript_tail tailRunes=%d waitMs=%d (brief failed, using the end of the transcript)", sessionID[:8], maxDirectTranscriptRunes, time.Since(started).Milliseconds())
+	return "【视频字幕】（到当前播放位置为止的全部字幕过长，这里只保留了最接近当前播放位置的部分）\n" + tailRunes(text, maxDirectTranscriptRunes)
+}
+
+// contextKind 说明提示词里放的是哪种视频内容，只用于日志
+func contextKind(knowledge string) string {
+	switch {
+	case strings.TrimSpace(knowledge) == "":
+		return "none"
+	case strings.HasPrefix(knowledge, "【视频字幕】"):
+		return "transcript"
+	case strings.HasPrefix(knowledge, "【视频概要】"):
+		return "brief"
+	default:
+		return "unknown"
+	}
+}
+
+// fetchBrief 逐个尝试本次的候选目标，返回第一个成功的结果；全部失败或总时限用完时返回空字符串
 func fetchBrief(sessionID, transcript string) string {
 	started := time.Now()
-	runes := []rune(strings.TrimSpace(transcript))
-	if len(runes) > maxBriefTranscriptRunes {
-		// 过长时保留开头和结尾，中间省略
-		head, tail := maxBriefTranscriptRunes*2/3, maxBriefTranscriptRunes/3
-		kept := append([]rune{}, runes[:head]...)
-		kept = append(kept, '…')
-		runes = append(kept, runes[len(runes)-tail:]...)
-	}
+	deadline := started.Add(briefTimeout)
+	runes := []rune(clipRunes(strings.TrimSpace(transcript), maxBriefTranscriptRunes))
 	candidates := briefChain()
 	if len(candidates) == 0 {
 		log.Printf("[REALTIME_TALK_BRIEF] session=%s has no available target (no model configured, empty key, or all keys cooling), continuing without brief", sessionID[:8])
 		return ""
 	}
 	for _, step := range candidates {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			log.Printf("[REALTIME_TALK_BRIEF] session=%s time budget of %s used up before trying step=%s, continuing without brief", sessionID[:8], briefTimeout, step.name)
+			break
+		}
 		stepStarted := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), briefTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), remaining)
 		brief, err := callBriefModel(ctx, step, string(runes))
 		cancel()
 		if err != nil {

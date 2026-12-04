@@ -20,12 +20,6 @@ services:
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER:-postgres}
       DB_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
 
-      # MinIO is private to the Compose network and is reached by service name.
-      MINIO_ENDPOINT: http://${MINIO_HOST:-minio}:${MINIO_PORT:-9000}
-      MINIO_ACCESS_KEY: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
-      MINIO_SECRET_KEY: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
-      MINIO_BUCKET: ${MINIO_BUCKET:-language-resources}
-
       # AI 模型链（划词解释 explain、纯翻译 translate）由挂载的 ai-chains.json 决定，文件里用 ${变量名} 引用下面的 Key。
       # Key 按厂商命名，只放在 .env，不写入代码仓库。
       ZHIPU_API_KEY: ${ZHIPU_API_KEY:-}
@@ -41,8 +35,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      minio:
-        condition: service_started
 
   postgres:
     image: postgres:17
@@ -70,23 +62,5 @@ services:
     # PostgreSQL is intentionally not published to the host. For local tools,
     # temporarily add: 127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432
 
-  minio:
-    image: ${MINIO_IMAGE:-dappros/minio:RELEASE.2025-09-07T16-13-09Z}
-    container_name: language-resources-minio
-    restart: unless-stopped
-    command: server /data --console-address ":9001"
-    environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Set MINIO_ROOT_USER in .env}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Set MINIO_ROOT_PASSWORD in .env}
-    volumes:
-      - minio-data:/data
-    expose:
-      - "9000"
-      - "9001"
-
-    # MinIO API and console are intentionally private. For local administration,
-    # temporarily add: 127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001
-
 volumes:
   postgres-data:
-  minio-data:

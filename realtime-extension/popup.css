@@ -9,23 +9,23 @@ body { width: 316px; min-width: 316px; min-height: 520px; margin: 0 auto; paddin
 button, input, select { font: inherit; }
 button { border: 0; cursor: pointer; }
 .popup-shell { min-height: 520px; padding: 18px; border: 1px solid rgba(255,255,255,.84); border-radius: 16px; background: radial-gradient(circle at 5% 8%, rgba(190,222,255,.62), transparent 28%), radial-gradient(circle at 96% 82%, rgba(202,228,255,.54), transparent 32%), linear-gradient(135deg, #f6fbff 0%, #eef6ff 48%, #f6f9ff 100%); box-shadow: 0 16px 34px rgba(92,132,175,.14), 0 2px 9px rgba(92,132,175,.08); overflow: visible; }
-.popup-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 1px 2px 16px; }
-.header-actions { display: flex; align-items: flex-start; gap: 8px; }
-.extension-toggle { display: inline-flex; align-items: center; justify-content: center; width: 34px; height: 28px; padding: 0; color: #fff; border: 0; border-radius: 9px; background: transparent; }
-.extension-toggle-track { position: relative; display: block; width: 30px; height: 18px; border-radius: 999px; background: #b9c7d6; box-shadow: inset 0 0 0 1px rgba(65,89,116,.14), inset 0 1px 2px rgba(25,46,72,.16); transition: background .18s ease, box-shadow .18s ease; }
-.extension-toggle-thumb { position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(26,51,80,.28); transition: transform .18s ease; }
+.popup-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 2px 2px 18px; }
+.header-actions { display: flex; align-items: center; gap: 10px; }
+.extension-toggle { display: inline-flex; align-items: center; justify-content: center; width: 46px; height: 38px; padding: 0; color: #fff; border: 0; border-radius: 9px; background: transparent; }
+.extension-toggle-track { position: relative; display: block; width: 40px; height: 23px; border-radius: 999px; background: #b9c7d6; box-shadow: inset 0 0 0 1px rgba(65,89,116,.14), inset 0 1px 2px rgba(25,46,72,.16); transition: background .18s ease, box-shadow .18s ease; }
+.extension-toggle-thumb { position: absolute; top: 4px; left: 4px; width: 15px; height: 15px; border-radius: 50%; background: #fff; box-shadow: 0 1px 3px rgba(26,51,80,.28); transition: transform .18s ease; }
 .extension-toggle[aria-checked="true"] .extension-toggle-track { background: #4f86c4; box-shadow: inset 0 0 0 1px rgba(45,101,167,.2), inset 0 1px 2px rgba(25,74,130,.18); }
-.extension-toggle[aria-checked="true"] .extension-toggle-thumb { transform: translateX(12px); }
+.extension-toggle[aria-checked="true"] .extension-toggle-thumb { transform: translateX(17px); }
 .extension-toggle:hover .extension-toggle-track { box-shadow: inset 0 0 0 1px rgba(65,89,116,.22), 0 0 0 3px rgba(79,134,196,.12); }
-.account-link { display: inline-flex; align-items: center; gap: 7px; color: #53677f; font-size: 13px; text-decoration: none; }
+.account-link { display: inline-flex; align-items: center; gap: 9px; color: #53677f; font-size: 17px; font-weight: 600; text-decoration: none; }
 .account-link:hover { color: #4f86c4; }
-.account-avatar { display: inline-flex; width: 30px; height: 30px; }
-.account-avatar svg { width: 30px; height: 30px; }
+.account-avatar { display: inline-flex; width: 42px; height: 42px; }
+.account-avatar svg { width: 42px; height: 42px; }
 .eyebrow, .card-kicker { color: #999999; font-size: 10px; font-weight: 700; letter-spacing: .11em; text-transform: uppercase; }
 h1 { margin: 5px 0 3px; color: #222222; font-size: 23px; letter-spacing: -.045em; }
 .popup-header p { margin: 0; color: #666666; font-size: 12px; line-height: 1.4; }
 .header-state { max-width: 104px; padding-top: 4px; color: #4f86c4; font-size: 10px; line-height: 1.35; text-align: right; }
-.icon-button { width: 28px; height: 28px; color: #53677f; border: 1px solid #d9e8f8; border-radius: 9px; background: rgba(255,255,255,.74); font-size: 14px; }
+.icon-button { width: 38px; height: 38px; color: #53677f; border: 1px solid #d9e8f8; border-radius: 11px; background: rgba(255,255,255,.74); font-size: 19px; }
 .icon-button:hover { color: #4f86c4; background: #edf6ff; }
 .note-card { margin-bottom: 10px; padding: 14px; border: 1px solid rgba(214,231,248,.94); border-radius: 14px; background: rgba(255,255,255,.95); box-shadow: 0 5px 14px rgba(92,132,175,.09); }
 .card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 13px; }

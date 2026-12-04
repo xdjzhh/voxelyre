@@ -412,8 +412,15 @@ async function stopTalkSession(reason = "client_stop", statusText = "已停止")
     talkPort = null;
     realtimeTalkSessionId = null;
     talkClosing = false;
+    setTalkContextWaiting(false);
     setTalkState(statusText, statusText === "连接失败" ? "error" : "stopped");
   }
+}
+
+// 等待中：字幕较长时，中继要先生成视频总结，对话才会开始。面板头部显示提示，状态行显示“等待中”
+function setTalkContextWaiting(waiting) {
+  talkPanel?.querySelector(".rt-talk-context-hint")?.toggleAttribute("hidden", !waiting);
+  if (waiting) setTalkState("等待中：正在生成视频总结…", "connecting");
 }
 
 function handleTalkEvent(event) {
@@ -428,9 +435,15 @@ function handleTalkEvent(event) {
         && (event.response?.status === "cancelled" || event.status === "cancelled"))) {
     stopTalkPlayback();
   }
+  if (type === "session.context.pending") {
+    talkLog("waiting for video brief");
+    setTalkContextWaiting(true);
+    return;
+  }
   if (type === "session.accepted") {
     realtimeTalkSessionId = event.realtimeSessionId || event.sessionId || null;
     talkLog("session accepted", { realtimeSessionId: realtimeTalkSessionId });
+    setTalkContextWaiting(false);
     setTalkState("服务已连接，等待模型", "connecting");
     return;
   }
@@ -546,6 +559,7 @@ async function startTalkSession() {
       talkReady = false;
       realtimeTalkSessionId = null;
       talkSessionStartSent = false;
+      setTalkContextWaiting(false);
       cleanupTalkMedia();
       const stop = dialog.querySelector(".rt-talk-stop");
       if (stop) stop.disabled = true;
@@ -557,7 +571,7 @@ async function startTalkSession() {
         sampleRate: 16000,
         mode: talkMode,
         videoContext: talkMode === "context" ? buildTalkVideoContext() : "",
-      // 到目前为止的全部字幕：中继在会话开始时用它生成一次视频概要
+      // 到目前为止的全部字幕：中继在会话开始时按长度决定直接放进提示词，还是先总结成视频概要
       videoTranscript: talkMode === "context" ? buildTalkVideoTranscript() : "",
         modalities: ["text", "audio"],
         inputAudioTranscription: true,
@@ -655,6 +669,7 @@ function createTalkPanel() {
       <div class="rt-talk-panel-title">
         <span class="rt-talk-kicker">口语练习</span>
         <strong>实时对话练习</strong>
+        <span class="rt-talk-context-hint" hidden>字幕较长，正在生成视频总结，开始对话前请稍候</span>
       </div>
       <div class="rt-talk-panel-actions">
         <button class="rt-talk-refresh" type="button" aria-label="重新连接实时对话" title="重新连接">↻</button>
@@ -662,7 +677,7 @@ function createTalkPanel() {
       </div>
     </div>
     <div class="rt-talk-mode" role="radiogroup" aria-label="对话模式">
-      <button class="rt-talk-mode-option is-active" type="button" role="radio" aria-checked="true" data-talk-mode="context" title="开始对话时把视频标题和最近的字幕发给模型">上下文对话</button>
+      <button class="rt-talk-mode-option is-active" type="button" role="radio" aria-checked="true" data-talk-mode="context" title="开始对话时把视频标题和到当前播放位置为止的字幕发给模型">上下文对话</button>
       <button class="rt-talk-mode-option" type="button" role="radio" aria-checked="false" data-talk-mode="chat" title="不发送视频内容，自由闲聊">闲聊</button>
     </div>
     <div class="rt-talk-state">
@@ -724,10 +739,7 @@ function toggleTalkPanel() {
 
 // 实时对话模式："context"（发送视频上下文）| "chat"（闲聊，不发送），由中继按模式选择提示词
 const TALK_MODE_KEY = "talkMode";
-// 上下文对话发送给模型的字幕范围：当前播放位置之前这么多个秒
-const TALK_CONTEXT_SECONDS = 180;
-const TALK_CONTEXT_MAX_CUES = 60;
-const TALK_CONTEXT_MAX_CHARS = 4000;
+// 上下文对话发送给中继的字幕上限（字符）：当前播放位置之前的全部字幕
 const TALK_TRANSCRIPT_MAX_CHARS = 60000;
 let talkModeLoaded = null;
 let talkModePickedByUser = false;
@@ -759,32 +771,13 @@ function talkCues() {
   return transcriptState && Array.isArray(transcriptState.historyRecords) ? transcriptState.historyRecords : [];
 }
 
-// 拼出“上下文对话”要发给模型的视频信息：标题、当前播放位置、之前几分钟的字幕原文。
+// 拼出“上下文对话”要发给模型的视频信息：只有视频标题。字幕由 buildTalkVideoTranscript 单独发送。
 function buildTalkVideoContext() {
-  const now = Number(videoEl?.currentTime);
-  const cues = talkCues();
-  const lines = [];
-  if (Number.isFinite(now)) {
-    for (let i = cues.length - 1; i >= 0 && lines.length < TALK_CONTEXT_MAX_CUES; i -= 1) {
-      const cue = cues[i];
-      const start = Number(cue.start);
-      const text = String(cue.text || "").trim();
-      // 只取当前播放位置之前的字幕；识别模式下时间可能有偏差，放宽 2 秒
-      if (!text || start > now + 2 || start < now - TALK_CONTEXT_SECONDS) continue;
-      lines.push(text);
-    }
-    lines.reverse();
-  }
   const title = document.title.replace(/\s*[-–—_]\s*(YouTube|bilibili|哔哩哔哩.*)\s*$/i, "").trim();
-  let context = `视频标题：${title || "未知"}`;
-  if (Number.isFinite(now)) context += `\n当前播放位置：${formatTime(now)}`;
-  if (lines.length) context += `\n最近 ${Math.min(TALK_CONTEXT_SECONDS, Math.round(now))} 秒内的字幕（按时间顺序）：\n${lines.join("\n")}`;
-  if (context.length > TALK_CONTEXT_MAX_CHARS) context = context.slice(0, TALK_CONTEXT_MAX_CHARS) + "…";
-  talkLog("video context built", { mode: currentMode, cueCount: lines.length, chars: context.length });
-  return context;
+  return `视频标题：${title || "未知"}`;
 }
 
-// 到目前为止的全部字幕（按时间顺序），只用于让中继生成视频概要，不直接进提示词
+// 到目前为止的全部字幕（按时间顺序）。中继按长度决定：短的话直接放进提示词，长的话先总结成视频概要
 function buildTalkVideoTranscript() {
   const now = Number(videoEl?.currentTime);
   const lines = [];

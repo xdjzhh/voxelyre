@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -52,6 +53,61 @@ func TestFetchBriefCoolsRateLimitedKey(t *testing.T) {
 	if !isCooling("limited", time.Now()) || isCooling("good", time.Now()) {
 		t.Fatal("only the rate-limited key should be cooling")
 	}
+}
+
+// 字幕不超过 4000 字符时原文直接进提示词；超过时用视频概要，概要写超了截到 2000 字符
+func TestVideoKnowledgeUsesBriefForLongTranscript(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("概", maxBriefRunes+50) + `"}}]}`))
+	}))
+	defer server.Close()
+	config := `{"brief":{"strategy":"sequential","models":[{"url":"` + server.URL + `","model":"test-model","apiKey":"test"}]}}`
+	path := filepath.Join(t.TempDir(), "ai-chains.json")
+	if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AI_CHAINS_PATH", path)
+
+	long := strings.Repeat("字", maxDirectTranscriptRunes+1)
+	got := videoKnowledge("session-knowledge", long)
+	if !strings.HasPrefix(got, "【视频概要】") {
+		t.Fatalf("long transcript: got %q..., want a brief", firstRunes(got, 20))
+	}
+	if body := strings.TrimPrefix(got, "【视频概要】（根据到当前播放位置为止的全部字幕整理）\n"); len([]rune(body)) > maxBriefRunes {
+		t.Fatalf("brief has %d runes, want at most %d", len([]rune(body)), maxBriefRunes)
+	}
+}
+
+// 没有字幕时什么都不加；短字幕直接放原文；长字幕的概要失败时放最接近当前播放位置（末尾）的那段字幕
+func TestVideoKnowledgeWithoutBriefModel(t *testing.T) {
+	// 不存在的配置文件：没有可用模型，长字幕的概要一定失败
+	t.Setenv("AI_CHAINS_PATH", filepath.Join(t.TempDir(), "missing.json"))
+
+	if got := videoKnowledge("session-knowledge", "  "); got != "" {
+		t.Fatalf("empty transcript: got %q, want nothing", got)
+	}
+	for _, size := range []int{10, maxDirectTranscriptRunes} {
+		transcript := strings.Repeat("字", size)
+		if got := videoKnowledge("session-knowledge", transcript); got != transcriptBlock+transcript {
+			t.Fatalf("transcript of %d runes: got %q..., want the transcript itself", size, firstRunes(got, 40))
+		}
+	}
+
+	// 前半段是较早的字幕，后半段是最接近当前播放位置的字幕；兜底只能带后半段
+	recent := strings.Repeat("新", maxDirectTranscriptRunes)
+	got := videoKnowledge("session-knowledge", strings.Repeat("旧", 3000)+recent)
+	want := "【视频字幕】（到当前播放位置为止的全部字幕过长，这里只保留了最接近当前播放位置的部分）\n" + recent
+	if got != want {
+		t.Fatalf("fallback: got %d runes starting with %q..., want exactly the last %d runes of the transcript", len([]rune(got)), firstRunes(got, 40), maxDirectTranscriptRunes)
+	}
+}
+
+func firstRunes(text string, count int) string {
+	if runes := []rune(text); len(runes) > count {
+		return string(runes[:count])
+	}
+	return text
 }
 
 // 新写法（对象）和旧写法（数组）都能读；apiKey 写成字符串或数组都可以

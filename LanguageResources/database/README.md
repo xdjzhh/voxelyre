@@ -7,7 +7,6 @@ PostgreSQL service mounts it into `/docker-entrypoint-initdb.d/` and mounts
 It creates:
 
 - `dictionary_entry`, populated from `ecdict.csv`;
-- `user_storage`, used for MinIO storage metadata;
 - the normalized-word index used by the dictionary API.
 
 PostgreSQL runs initialization scripts only when its data volume is created for
@@ -18,5 +17,5 @@ docker compose down -v
 docker compose up -d --build
 ```
 
-`down -v` deletes the PostgreSQL and MinIO volumes, so do not use it when data
+`down -v` deletes the PostgreSQL volume, so do not use it when data
 must be preserved.

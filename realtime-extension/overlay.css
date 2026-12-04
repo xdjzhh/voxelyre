@@ -244,6 +244,7 @@
 .rt-talk-panel-actions { display: inline-flex; align-items: center; gap: 6px; }
 .rt-talk-kicker { color: #8d96a3; font-size: 10px; font-weight: 700; letter-spacing: .1em; }
 .rt-talk-panel-title strong { color: #20242b; font-size: 15px; font-weight: 650; }
+.rt-talk-context-hint { color: #326bc9; font-size: 11px; line-height: 1.4; }
 .rt-talk-refresh { width: 25px; height: 25px; color: #87909b; border: 1px solid #e7ebf0; border-radius: 8px; background: #f7f8fa; font-size: 17px; line-height: 20px; cursor: pointer; }
 .rt-talk-refresh:hover { color: #326bc9; background: #eef4ff; }
 .rt-talk-close { width: 25px; height: 25px; color: #87909b; border: 1px solid #e7ebf0; border-radius: 8px; background: #f7f8fa; font-size: 18px; line-height: 20px; cursor: pointer; }

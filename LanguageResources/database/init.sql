@@ -27,14 +27,6 @@ CREATE TABLE IF NOT EXISTS dictionary_entry (
 CREATE INDEX IF NOT EXISTS idx_dictionary_word_normalized
     ON dictionary_entry USING btree (word_normalized);
 
--- Storage metadata used by UserStorageMapper.
-CREATE TABLE IF NOT EXISTS user_storage (
-    id BIGSERIAL PRIMARY KEY,
-    user_id TEXT NOT NULL UNIQUE,
-    storage_path TEXT NOT NULL,
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-);
-
 -- Stage the CSV before converting numeric columns. This keeps malformed
 -- numeric values from aborting the whole import.
 CREATE UNLOGGED TABLE IF NOT EXISTS ecdict_raw (
@@ -94,7 +86,4 @@ FROM ecdict_raw;
 ANALYZE dictionary_entry;
 
 SELECT 'dictionary_entry' AS table_name, count(*) AS row_count
-FROM dictionary_entry
-UNION ALL
-SELECT 'user_storage', count(*)
-FROM user_storage;
+FROM dictionary_entry;

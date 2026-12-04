@@ -3,36 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light">
-  <title>Voxelyre 设置</title>
+  <title>听与说Voxelyre 设置</title>
   <link rel="stylesheet" href="options.css">
+  <link rel="stylesheet" href="word-card.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="icons/voxelyre-32.png" alt="">
-      <span class="brand-name">Voxelyre</span>
+      <img class="brand-logo" src="icons/voxelyre-128.png" alt="">
+      <span class="brand-name">听与说Voxelyre</span>
       <span id="appVersion" class="brand-version"></span>
     </div>
     <span class="topbar-note">所有设置与收藏仅保存在本机</span>
   </header>
 
   <div class="layout">
+    <!-- 左侧导航：每一项对应右侧的一张卡片，点击只切换卡片，不跳转页面 -->
     <nav class="side-nav" aria-label="设置导航">
-      <p class="nav-group">基本设置</p>
+      <p class="nav-group">设置</p>
       <a class="nav-item is-active" href="#section-asr">字幕识别</a>
       <a class="nav-item" href="#section-favorites">收藏</a>
-      <a class="nav-item" href="review.html">收藏回顾</a>
-      <a class="nav-item" href="#section-io">导入/导出</a>
+      <a class="nav-item" href="#section-review">收藏回顾</a>
+      <a class="nav-item" href="#section-io">导入 / 导出</a>
       <a class="nav-item" href="#section-about">关于</a>
     </nav>
 
     <main class="content">
-      <div class="content-head">
-        <h1>基本设置</h1>
-      </div>
-
       <section id="section-asr" class="panel">
-        <h2>字幕识别</h2>
+        <h1>字幕识别</h1>
         <div class="row">
           <div class="row-text">
             <label for="rtMode">字幕来源</label>
@@ -57,8 +55,8 @@
         <p id="asrStatus" class="row-status" role="status"></p>
       </section>
 
-      <section id="section-favorites" class="panel">
-        <h2>收藏</h2>
+      <section id="section-favorites" class="panel" hidden>
+        <h1>收藏</h1>
         <div class="row">
           <div class="row-text">
             <label>选择收藏保存文件</label>
@@ -81,13 +79,24 @@
             <label>已收藏</label>
             <p id="favoritesCount">0 条</p>
           </div>
-          <a class="ghost-button" href="review.html">查看收藏回顾</a>
+          <button id="openReview" class="ghost-button" type="button">查看收藏回顾</button>
         </div>
         <p id="favoritesStatus" class="row-status" role="status"></p>
       </section>
 
-      <section id="section-io" class="panel">
-        <h2>导入 / 导出</h2>
+      <section id="section-review" class="panel" hidden>
+        <h1>收藏回顾</h1>
+        <p class="panel-desc">词典查询与 AI 解释两部分都按视频页的卡片样式显示，最新的排在前面。点卡片上的喇叭可以播放读音。</p>
+        <div class="review-toolbar">
+          <input id="reviewSearch" class="control-input" type="search" placeholder="搜索单词、释义或 AI 解释" aria-label="搜索收藏" autocomplete="off">
+        </div>
+        <p id="reviewCount" class="review-count"></p>
+        <p id="reviewEmpty" class="review-empty" hidden></p>
+        <div id="reviewList" class="review-list"></div>
+      </section>
+
+      <section id="section-io" class="panel" hidden>
+        <h1>导入 / 导出</h1>
         <div class="row">
           <div class="row-text">
             <label>导出</label>
@@ -111,11 +120,11 @@
         <p id="ioStatus" class="row-status" role="status"></p>
       </section>
 
-      <section id="section-about" class="panel">
-        <h2>关于</h2>
+      <section id="section-about" class="panel" hidden>
+        <h1>关于</h1>
         <div class="row">
           <div class="row-text">
-            <label>Voxelyre</label>
+            <label>听与说Voxelyre</label>
             <p id="aboutVersion"></p>
           </div>
         </div>
@@ -127,12 +136,13 @@
         </div>
       </section>
 
-      <footer class="page-footer">Voxelyre · 仅本地显示与处理</footer>
+      <footer class="page-footer">听与说Voxelyre · 仅本地显示与处理</footer>
     </main>
   </div>
 
   <script src="gateway-config.js"></script>
   <script src="favorites-sync.js"></script>
+  <script src="word-card.js"></script>
   <script src="options.js"></script>
 </body>
 </html>
