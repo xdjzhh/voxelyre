@@ -81,7 +81,7 @@
   position: fixed;
   z-index: 2147483647;
   right: 24px;
-  bottom: 76px;
+  top: 76px;
   width: min(470px, calc(100vw - 32px));
   height: auto;
   min-width: 320px;
