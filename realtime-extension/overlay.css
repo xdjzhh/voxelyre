@@ -49,6 +49,8 @@
 #realtime-floating-ball.left .rt-float-hit-area { right: -8px; left: -8px; }
 #realtime-floating-ball .rt-float-logo { position: relative; z-index: 1; width: 30px; height: 30px; object-fit: cover; border: 0; border-radius: 50%; background: transparent; box-shadow: none; transition: filter .18s ease, opacity .18s ease; }
 #realtime-floating-ball.is-paused .rt-float-logo { filter: grayscale(1) saturate(0); opacity: .62; }
+/* 扩展被关闭时（弹窗顶部的开关），悬浮球也彻底隐藏 */
+#realtime-floating-ball.is-extension-off { display: none !important; }
 #realtime-floating-ball.is-paused .rt-float-main { background: transparent; }
 #realtime-floating-ball.is-busy .rt-float-main { cursor: wait; }
 #realtime-floating-ball.dragging .rt-float-main { cursor: move; transform: translateX(0); }

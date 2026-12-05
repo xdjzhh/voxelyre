@@ -257,6 +257,10 @@ async function refresh() {
     modeKicker.textContent = "扩展已关闭";
     statusDot.classList.add("error");
     statusDot.classList.remove("active");
+  } else if (rt?.suspended) {
+    modeKicker.textContent = "字幕窗已关闭";
+    statusDot.classList.add("error");
+    statusDot.classList.remove("active");
   } else if (rt?.mode) {
     modeKicker.textContent = "识别方案";
     const hasError = /error|disconnect|failed|busy/.test(asrState);

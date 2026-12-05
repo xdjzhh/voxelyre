@@ -1078,6 +1078,8 @@ let floatingBallBusy = false;
 
 function updateFloatingBallState() {
   if (!floatingBall) return;
+  // 扩展被关闭：悬浮球也隐藏，只能从工具栏图标的弹窗重新打开
+  floatingBall.classList.toggle("is-extension-off", !extensionEnabled);
   const active = !overlaySuppressed;
   floatingBall.classList.toggle("is-paused", !active);
   const button = floatingBall.querySelector(".rt-float-main");
@@ -1322,23 +1324,29 @@ async function setExtensionEnabled(enabled, persist = true) {
     overlaySuppressed = true;
     stopCurrentMode();
     removeOverlayPanel("extension-disabled");
-    updateFloatingBallState();
+    if (floatingBall) floatingBall.remove();
+    floatingBall = null;
     return { ok: true, enabled: false };
   }
   await resumeRealtimeFromFloatingBall();
   return { ok: true, enabled: true };
 }
 
-function suspendRealtimeFromFloatingBall(reason = "float-ball-stop") {
+// 悬浮球/便签上的关闭：停止识别并移除字幕窗，但悬浮球保留。
+// 该状态写入本地存储，新打开的页面会继承（不会自动再弹出字幕窗）。
+function suspendRealtimeFromFloatingBall(reason = "float-ball-stop", persist = true) {
   overlaySuppressed = true;
+  if (persist) chrome.storage.local.set({ rtOverlaySuspended: true }).catch(() => {});
   stopCurrentMode();
   removeOverlayPanel(reason);
   updateFloatingBallState();
 }
 
-async function resumeRealtimeFromFloatingBall() {
+async function resumeRealtimeFromFloatingBall(persist = true) {
   extensionEnabled = true;
-  chrome.storage.local.set({ rtExtensionEnabled: true }).catch(() => {});
+  if (persist) {
+    chrome.storage.local.set({ rtExtensionEnabled: true, rtOverlaySuspended: false }).catch(() => {});
+  }
   overlaySuppressed = false;
   injectOverlay();
   const saved = await chrome.storage.local.get(["rtMode", "asrMode"]).catch(() => ({}));
@@ -3044,7 +3052,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === "GET_RT_STATE") {
-    sendResponse({ mode: currentMode, recording: recording, enabled: extensionEnabled && !overlaySuppressed, autoScrollEnabled: autoScrollEnabled, webButtonState });
+    sendResponse({ mode: currentMode, recording: recording, enabled: extensionEnabled, suspended: overlaySuppressed, autoScrollEnabled: autoScrollEnabled, webButtonState });
     return false;
   }
   if (msg.type === "SET_EXTENSION_ENABLED") {
@@ -3118,28 +3126,41 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   return false;
 });
 
-// SPA 页面（YouTube/B站）切换路由后 body 可能重建，定期确保悬浮窗存在
-injectOverlay();
+// SPA 页面（YouTube/B站）切换路由后 body 可能重建，悬浮窗由下方定时器确保存在。
+// 字幕窗不在这里注入：先读取本地保存的状态（扩展是否关闭、字幕窗是否被关闭），再决定是否显示。
 bindHighlightVideo();
 window.addEventListener("pagehide", () => {
   // 页面离开时释放当前会话的纯文本字幕历史。
   void discardTranscriptSession(transcriptState, "pagehide");
 }, { once: false });
 // 初始化扩展开关和上次选择的方案。
-chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null }).then((saved) => {
+chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null, rtOverlaySuspended: false }).then((saved) => {
   extensionEnabled = saved.rtExtensionEnabled !== false;
   if (!extensionEnabled) {
     overlaySuppressed = true;
-    removeOverlayPanel("extension-disabled");
-    updateFloatingBallState();
+    if (floatingBall) floatingBall.remove();
+    floatingBall = null;
     return;
   }
+  // 上次在别的页面关闭过字幕窗：这里也不自动弹出
+  if (saved.rtOverlaySuspended) {
+    overlaySuppressed = true;
+    return;
+  }
+  injectOverlay();
   // 页面加载自动恢复：automatic=true，不 forceNew——busy 时提示被占用，
   // 空闲时才建 WS；强制接管只留给手动刷新按钮/方案按钮。
   if (saved.rtMode && !currentMode) activateMode(saved.rtMode, true);
 }).catch(() => {});
 chrome.storage.onChanged.addListener((changes, areaName) => {
-  if (areaName !== "local" || !changes.rtExtensionEnabled) return;
+  if (areaName !== "local") return;
+  // 在某个页面关闭字幕窗后，其他已打开的页面也一并关闭。
+  // 反过来（重新打开）不同步：识别会话同一时间只能有一个页面使用，
+  // 其他页面若跟着自动开始识别会抢占当前页面的会话，需要各自点悬浮球再打开。
+  if (changes.rtOverlaySuspended?.newValue === true && extensionEnabled && !overlaySuppressed) {
+    suspendRealtimeFromFloatingBall("float-ball-stop", false);
+  }
+  if (!changes.rtExtensionEnabled) return;
   const enabled = changes.rtExtensionEnabled.newValue !== false;
   if (enabled === extensionEnabled) return;
   void setExtensionEnabled(enabled, false);
