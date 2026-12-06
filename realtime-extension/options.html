@@ -24,6 +24,7 @@
       <a class="nav-item is-active" href="#section-asr">字幕识别</a>
       <a class="nav-item" href="#section-favorites">收藏</a>
       <a class="nav-item" href="#section-review">收藏回顾</a>
+      <a class="nav-item" href="#section-sites">生效网站</a>
       <a class="nav-item" href="#section-io">导入 / 导出</a>
       <a class="nav-item" href="#section-about">关于</a>
     </nav>
@@ -93,6 +94,29 @@
         <p id="reviewCount" class="review-count"></p>
         <p id="reviewEmpty" class="review-empty" hidden></p>
         <div id="reviewList" class="review-list"></div>
+      </section>
+
+      <section id="section-sites" class="panel" hidden>
+        <h1>生效网站</h1>
+        <p class="panel-desc">在列出的网站上显示字幕悬浮窗、划词查词与语音识别。</p>
+        <div class="row row-stack">
+          <div class="row-text">
+            <label for="siteInput">添加网站</label>
+            <p>输入域名或网址，例如 v.qq.com。添加时浏览器会询问是否允许访问该网站；已打开的页面会立即生效，刷新后字幕捕获更完整。</p>
+          </div>
+          <div class="control-group">
+            <input id="siteInput" class="control-input" type="text" placeholder="v.qq.com" spellcheck="false" autocomplete="off">
+            <button id="addSite" class="primary-button" type="button">添加</button>
+          </div>
+        </div>
+        <p id="sitesStatus" class="row-status" role="status"></p>
+        <div class="row">
+          <div class="row-text">
+            <label>已生效的网站</label>
+            <p>内置网站不可移除；自己添加的网站移除后，该网站上已打开的页面刷新即恢复原状。</p>
+          </div>
+        </div>
+        <ul id="siteList" class="site-list"></ul>
       </section>
 
       <section id="section-io" class="panel" hidden>

@@ -20,9 +20,13 @@
   },
   "permissions": [
     "offscreen",
-    "webRequest",
     "storage",
-    "tabs"
+    "tabs",
+    "scripting"
+  ],
+  "optional_host_permissions": [
+    "http://*/*",
+    "https://*/*"
   ],
   "host_permissions": [
     "https://www.trylingolens.com/*",
@@ -34,6 +38,7 @@
     "https://*.bilivideo.com/*",
     "https://*.bilivideo.cn/*",
     "https://*.akamaized.net/*",
+    "https://hls.ted.com/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
     "https://dict.youdao.com/*",
@@ -45,9 +50,9 @@
   "content_scripts": [
     {
       "matches": [
-        "https://www.trylingolens.com/*",
         "https://www.youtube.com/*",
-        "https://www.bilibili.com/*"
+        "https://www.bilibili.com/*",
+        "https://www.ted.com/*"
       ],
       "js": ["word-card.js", "content.js"],
       "css": ["overlay.css", "word-card.css"],
@@ -56,7 +61,8 @@
     {
       "matches": [
         "https://www.youtube.com/*",
-        "https://www.bilibili.com/*"
+        "https://www.bilibili.com/*",
+        "https://www.ted.com/*"
       ],
       "js": ["inject.js"],
       "run_at": "document_start",
@@ -67,9 +73,11 @@
     {
       "resources": ["pcm-worklet.js", "talk-pcm-worklet.js", "popup.html", "popup.css", "popup.js", "icons/voxelyre-128.png"],
       "matches": [
-        "https://www.trylingolens.com/*",
         "https://www.youtube.com/*",
-        "https://www.bilibili.com/*"
+        "https://www.bilibili.com/*",
+        "https://www.ted.com/*",
+        "http://*/*",
+        "https://*/*"
       ]
     }
   ],

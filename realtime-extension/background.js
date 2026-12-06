@@ -1,8 +1,7 @@
 // MV3 后台 service worker：
 importScripts("gateway-config.js");
 
-// A：接收页面 AudioWorklet 的 PCM，经 Nginx 网关连接 ASR。
-// B：仅在 A 不可用时尝试抓取可独立播放的媒体直链并由 offscreen 陪播。
+// 接收页面 AudioWorklet 的 PCM，经 Nginx 网关连接 ASR；内置方案的数据面经 offscreen 中的识别 Worker 处理。
 
 importScripts("local-asr/transport.js");
 importScripts("favorites-sync.js");
@@ -258,12 +257,6 @@ let pendingRestartReset = false;
 // 宽限期内 WS/engine 流保持原样，重连后 ensureWS 会直接复用现有连接。
 const PORT_GRACE_MS = 16000;
 let portGraceTimer = null;
-
-let bListener = false;
-let bArmed = false;
-let bGotUrl = null;
-let bTargetTabId = null;
-let bTimer = null;
 
 // realtime-talk 使用与 ASR 相同的后台连接所有权模型。
 let realtimeTalkWs = null;
@@ -546,9 +539,8 @@ async function ensureWS(config = sessionConfig) {
 
   setAsrState("connecting");
   const { asrMode } = await config.settings;
-  // Local mode with correction still uses the remote WebSocket: the server's
-  // two-pass revise lines replace the local 20M lines.
-  const local = asrMode === "local" && config.correction !== true;
+  // 内置模式只用内置模型，不走 WebSocket
+  const local = asrMode === "local";
   wsIsLocal = local;
   wsUrl = local ? "内置 Zipformer EN INT8" : await getAsrUrl();
   if (local) await ensureOffscreen();
@@ -671,6 +663,8 @@ async function ensureWS(config = sessionConfig) {
       return;
     }
     if (message.type === "error") {
+      // 原地重置被服务端拒绝：清除标记，避免之后新连接的 session.ready 被误判为重置完成
+      pendingRestartReset = false;
       addLog(`ASR 错误: ${message.error || "未知错误"}`);
       broadcast({ type: "ASR_STATUS", state: "error", text: message.error || "ASR 错误" });
       if (wsReadyReject) rejectWsReady(new Error(message.error || "ASR 错误"));
@@ -853,7 +847,7 @@ async function handlePortMessage(port, scheme, message) {
       }
       activeScheme = scheme;
       activePort = port;
-      activeTabId = port.sender?.tab?.id ?? (scheme === "B" ? bTargetTabId : null);
+      activeTabId = port.sender?.tab?.id ?? null;
       const sampleRate = Number(message.sampleRate) || 16000;
       sessionConfig = {
         scheme,
@@ -940,8 +934,8 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => handleRealtimeTalkPortDisconnect(port));
     return;
   }
-  if (port.name !== "pcm-A" && port.name !== "pcm-B") return;
-  const scheme = port.name === "pcm-A" ? "A" : "B";
+  if (port.name !== "pcm-A") return;
+  const scheme = "A";
   port.onMessage.addListener((message) => {
     handlePortMessage(port, scheme, message).catch((error) => {
       addLog(`${scheme} 消息处理失败: ${error.message || error}`);
@@ -958,7 +952,7 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-// ---------- 方案 B：只尝试可独立播放的直链 ----------
+// ---------- offscreen 文档（内置方案的识别 Worker 运行在这里） ----------
 let offscreenCreation;
 
 async function ensureOffscreen() {
@@ -983,60 +977,72 @@ async function createOffscreen() {
   });
 }
 
-function clearBTimer() {
-  if (bTimer) clearTimeout(bTimer);
-  bTimer = null;
+// ---------- 生效网站（设置页“生效网站”里用户自己添加的网站） ----------
+// 内置网站写在 manifest 的 content_scripts 里；用户添加的网站在这里动态注册同样的脚本。
+const CUSTOM_SITES_KEY = "rtCustomSites";
+const CUSTOM_SCRIPT_PREFIX = "voxelyre-custom-";
+
+function customContentScripts(pattern) {
+  // 脚本 id 只允许字母、数字、下划线和连字符
+  const base = CUSTOM_SCRIPT_PREFIX + pattern.replace(/[^a-zA-Z0-9_-]/g, "-");
+  return [
+    { id: `${base}-page`, matches: [pattern], js: ["word-card.js", "content.js"], css: ["overlay.css", "word-card.css"], runAt: "document_idle" },
+    { id: `${base}-main`, matches: [pattern], js: ["inject.js"], runAt: "document_start", world: "MAIN" },
+  ];
 }
 
-function reportBStatus(text) {
-  addLog(text);
-  sendToTab(bTargetTabId, { type: "ASR_STATUS", state: "fallback", text });
+// 让已注册的脚本与保存的网站列表保持一致（扩展重新加载后动态注册会被清空，所以启动时也要调用）
+async function syncCustomSiteScripts() {
+  const { [CUSTOM_SITES_KEY]: stored = [] } = await chrome.storage.local.get(CUSTOM_SITES_KEY);
+  // 已成为内置网站的条目（例如先手动添加、后来被写进 manifest）不再重复注册，避免脚本注入两次
+  const BUILTIN_ROOTS = ["youtube.com", "bilibili.com", "ted.com"];
+  const isBuiltin = (site) => BUILTIN_ROOTS.some((root) => site.host === root || String(site.host || "").endsWith(`.${root}`));
+  const sites = (Array.isArray(stored) ? stored : []).filter((site) => typeof site?.pattern === "string" && !isBuiltin(site));
+  const wanted = new Map(sites.flatMap((site) => customContentScripts(site.pattern)).map((script) => [script.id, script]));
+  const registered = await chrome.scripting.getRegisteredContentScripts();
+  const stale = registered.filter((script) => script.id.startsWith(CUSTOM_SCRIPT_PREFIX) && !wanted.has(script.id)).map((script) => script.id);
+  if (stale.length) await chrome.scripting.unregisterContentScripts({ ids: stale });
+  const missing = [...wanted.values()].filter((script) => !registered.some((item) => item.id === script.id));
+  if (missing.length) await chrome.scripting.registerContentScripts(missing);
 }
 
-async function armB(tabId) {
-  bArmed = true;
-  bGotUrl = null;
-  bTargetTabId = Number.isInteger(tabId) ? tabId : null;
-  clearBTimer();
-  addLog(`方案B已就绪，目标标签页 ${bTargetTabId ?? "未知"}`);
-  reportBStatus("方案A不可用，正在尝试方案B…");
-  bTimer = setTimeout(() => {
-    if (!bArmed) return;
-    bArmed = false;
-    reportBStatus("方案B未找到可独立播放的媒体直链，当前视频暂不支持实时字幕");
-  }, 8000);
-
-  if (bListener) return;
-  bListener = true;
-  chrome.webRequest.onBeforeRequest.addListener(
-    onMediaRequest,
-    { urls: ["https://*/*"], types: ["media"] },
-    [],
-  );
-}
-
-async function onMediaRequest(details) {
-  if (!bArmed || bGotUrl || (bTargetTabId !== null && details.tabId !== bTargetTabId)) return;
-  if (!/aliyuncs\.com|trylingolens\.com|googlevideo\.com|bilivideo\.(com|cn)|akamaized\.net/.test(details.url)) return;
-
-  bGotUrl = details.url;
-  bArmed = false;
-  clearBTimer();
-  addLog(`方案B抓到媒体直链: ${details.url.slice(0, 90)}…`);
-
-  if (/googlevideo\.com|bilivideo\.(com|cn)|akamaized\.net/.test(details.url)) {
-    reportBStatus("检测到 MSE/分段媒体流，方案B无法稳定陪播；当前视频暂不支持");
-    return;
-  }
-
-  try {
-    await ensureOffscreen();
-    chrome.runtime.sendMessage({ type: "B_PLAY", url: bGotUrl, tabId: bTargetTabId });
-    reportBStatus("方案B已获取直链，正在启动旁路识别…");
-  } catch (error) {
-    reportBStatus(`方案B启动失败，当前视频暂不支持：${error.message || error}`);
+// 已打开的页面不会自动获得新注册的脚本，这里手动补注入一次
+async function injectOpenTabs(pattern) {
+  const tabs = await chrome.tabs.query({ url: [pattern] }).catch(() => []);
+  for (const tab of tabs) {
+    if (!Number.isInteger(tab.id)) continue;
+    const target = { tabId: tab.id };
+    const [probe] = await chrome.scripting.executeScript({ target, func: () => window.__voxelyreContentLoaded === true }).catch(() => []);
+    if (probe?.result) continue;
+    await chrome.scripting.insertCSS({ target, files: ["overlay.css", "word-card.css"] }).catch(() => {});
+    await chrome.scripting.executeScript({ target, files: ["inject.js"], world: "MAIN" }).catch(() => {});
+    await chrome.scripting.executeScript({ target, files: ["word-card.js", "content.js"] }).catch(() => {});
   }
 }
+
+// 设置页已取得（或不再需要）该网站的访问授权后通知这里：更新列表、同步注册脚本
+async function applyCustomSites(message) {
+  const { [CUSTOM_SITES_KEY]: stored = [] } = await chrome.storage.local.get(CUSTOM_SITES_KEY);
+  let sites = (Array.isArray(stored) ? stored : []).filter((site) => typeof site?.pattern === "string");
+  if (message.type === "SITES_ADD") {
+    if (!sites.some((site) => site.pattern === message.pattern)) {
+      sites = [...sites, { pattern: message.pattern, host: message.host }];
+    }
+  } else {
+    sites = sites.filter((site) => site.pattern !== message.pattern);
+  }
+  await chrome.storage.local.set({ [CUSTOM_SITES_KEY]: sites });
+  await syncCustomSiteScripts();
+  if (message.type === "SITES_ADD") await injectOpenTabs(message.pattern);
+  else {
+    // 授权是按 http / https 分别授予的，撤销时也分开列出
+    const host = message.pattern.replace(/^\*:\/\//, "").replace(/\/\*$/, "");
+    await chrome.permissions.remove({ origins: [`http://${host}/*`, `https://${host}/*`] }).catch(() => {});
+  }
+}
+
+chrome.runtime.onInstalled.addListener(() => { syncCustomSiteScripts().catch(() => {}); });
+chrome.runtime.onStartup.addListener(() => { syncCustomSiteScripts().catch(() => {}); });
 
 // ---------- popup / content 消息 ----------
 // 统一查词：优先无需 Key 的免费网页词典，由扩展后台直连（每个用户用各自的 IP，
@@ -1270,10 +1276,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
 
-  if (message.type === "A_LOG" || message.type === "B_LOG") {
+  if (message.type === "A_LOG") {
     addLog(message.msg || "");
     if (message.tabId) sendToTab(message.tabId, { type: "ASR_STATUS", state: "info", text: message.msg || "" });
     return false;
+  }
+
+  if (message.type === "SITES_ADD" || message.type === "SITES_REMOVE") {
+    applyCustomSites(message)
+      .then((result) => sendResponse({ ok: true, ...result }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
   }
 
   if (message.type === "START_A" || message.type === "STOP_A") {
@@ -1281,21 +1294,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tab = tabs[0];
       if (tab?.id) sendToTab(tab.id, { type: message.type });
     });
-    return false;
-  }
-
-  if (message.type === "START_B") {
-    const tabId = Number.isInteger(sender.tab?.id) ? sender.tab.id : null;
-    if (tabId !== null) void armB(tabId);
-    else chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => void armB(tabs[0]?.id ?? null));
-    return false;
-  }
-
-  if (message.type === "STOP_B") {
-    bArmed = false;
-    clearBTimer();
-    chrome.runtime.sendMessage({ type: "B_STOP" });
-    reportBStatus("方案B已停止");
     return false;
   }
 

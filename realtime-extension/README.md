@@ -2,9 +2,9 @@
 
 在 Chrome 扩展管理页加载此目录（`chrome://extensions` → 加载已解压的扩展程序）。
 
-## 总体架构：方案A（已实现）与方案B（未实现）
+## 总体架构：页面内旁路采集
 
-### 方案A：页面内旁路采集（当前全部可用能力）
+### 采集层（当前全部可用能力）
 
 **共同采集层**：在视频页面内找到主 `<video>` → `captureStream()` → `AudioWorklet`（实际采样率）→ PCM16 → base64，按视频时间轴锚定字幕。三条字幕来源路径共享这一采集与渲染管线（`renderSubtitle`：partial 行内替换、final 逐词可点击查询、点击整行跳转视频）：
 
@@ -30,21 +30,6 @@
 - 推理中的未定稿字幕在会话重启时固化保留，不删除
 - 内置方案保活：offscreen 以 `BLOBS + AUDIO_PLAYBACK` 双 reason 创建 + 静音 oscillator 维持真实音频活动 + 2s 轮询自愈
 - 端口断开 16s 宽限期，同 tab 重连复用现有会话
-
-### 方案B：webRequest 抓直链 + offscreen 陪播（未实现，仅存骨架）
-
-**设计目标**：当视频页面无法暴露可采集的音轨（方案A 的 `captureStream` 失效，如部分 MSE/DRM 场景）时，用 `webRequest` 观察播放器实际拉取的媒体分片/直链 URL，将 URL 交给 offscreen document 中的隐藏 `<video>`/`<audio>` 陪播，从陪播元素采集音频送 ASR，实现不依赖页面内音轨的识别。
-
-**当前状态**：仅有骨架代码，完整流程未实现、未验证——
-- `manifest.json`：`webRequest` 权限、`*.googlevideo.com` / `*.bilivideo.com` 等媒体域 host_permissions 已就位
-- `background.js`：`START_B` / `STOP_B` 消息入口、`bListener`/`bArmed`/`bGotUrl` 状态骨架存在
-- `offscreen.js`：`B_PLAY` / `B_STOP` 处理与 `startB`/`stopB` 陪播骨架存在
-
-**后续探索要点**：
-1. 媒体直链识别：区分可独立播放的直链（带签名参数的完整音频轨）与 DASH/HLS 分片（需自行拼接时间轴）；MSE/DRM 内容大概率拿不到可播放直链，需明确降级提示
-2. 陪播同步：offscreen 陪播元素与页面视频的播放/暂停/倍速/seek 需保持同步（`tabs` 消息或端口双向同步）
-3. 音频选取：优先音频轨直链（`googlevideo.com` 的 audio itag；B站 `-30280` 等音频流），避免下载视频轨浪费带宽
-4. 与方案A三路径的融合：作为方案A采集层的替代（识别后端仍可内置/WS 二选一），而非独立第四方案
 
 ## 内置资源
 

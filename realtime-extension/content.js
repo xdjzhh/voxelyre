@@ -1,8 +1,11 @@
-// 方案A：页面内旁路录音（非 tabCapture）+ 悬浮透明字幕窗
+// 页面内旁路录音（非 tabCapture）+ 悬浮透明字幕窗
 // 录音：找到主 <video> -> captureStream() -> AudioWorklet(实际采样率) -> PCM16
 //      -> base64 过 port -> 后台 WS 直连 ASR（Moonshine）
 // 显示：Voxelyre 在页面右下角注入半透明悬浮窗，
 //      partial 行内替换更新（不重复堆叠），final 定稿高亮
+
+// 标记：后台向“已打开的自定义网站页面”补注入脚本前，用它判断本页是否已注入，避免重复注入
+window.__voxelyreContentLoaded = true;
 
 let actx = null, srcNode = null, workletNode = null, silentGain = null, port = null;
 const ASR_SAMPLE_RATE = 16000;
@@ -18,8 +21,8 @@ let videoPaused = false;    // 视频暂停时挂起音频采集，避免继续�
 let sentSamples = 0;        // 当前 ASR 会话累计发送样本数
 let sessionVideoDuration = 0;
 let subtitleSessionKey = 0;
-let fallbackAttempted = false;
 let waitingForSessionRestart = false;
+let restartRequestedAt = 0;  // 发出流重置请求的时刻，用于兜底超时
 // 流重置等待期本地缓冲的音频块：session-reset 后按新时间轴补发，避免音频空洞
 let restartBuffer = [];
 let autoScrollEnabled = true;
@@ -33,6 +36,9 @@ let capturePlaybackRate = 1;
 let captureSilentSince = null;
 let captureRestartScheduled = false;
 let captureRestartCooldownUntil = 0;
+let stallVideoTime = null;     // 上一次确认视频在前进时的播放位置
+let stallAudioSeconds = 0;     // 播放位置未前进期间到达的音频时长
+let stallDropping = false;     // 当前处于卡顿且已在丢弃补位静音
 
 // 平滑滚动会异步触发多个 scroll 事件；使用 token 防止旧定时器提前
 // 解除保护，把程序滚动误判成用户手动滚动。
@@ -1725,7 +1731,8 @@ function renderSubtitle(j) {
   const timeEl = line.querySelector(".rt-time");
   if (timeEl.textContent !== formatTime(startSec)) timeEl.textContent = formatTime(startSec);
   // 未定稿 "…"；第一遍实时结果（尚未修正）"↻"；修正后（或回放已修正的记录）才是 "✓"
-  const isCorrected = isRevision || Boolean(j.revised);
+  // 内置模型只在本机识别、没有第二遍修正，定稿即最终结果，直接显示 "✓"
+  const isCorrected = isRevision || Boolean(j.revised) || (currentMode === "local" && isFinal);
   const prefix = isCorrected ? "✓ " : (isFinal ? "↻ " : "… ");
   const fullText = j.text || "";
   const textEl = line.querySelector(".rt-text");
@@ -1961,12 +1968,76 @@ function fetchSubtitleDoc(url) {
   });
 }
 
+// 后台没有该域名的访问授权时，改由网页自身代取（inject.js 在 MAIN world 用网页的 fetch 请求，
+// 权限与播放器自己请求相同）。
+function fetchSubtitleViaPage(url) {
+  return new Promise((resolve) => {
+    const requestId = ++webProbeSeq;
+    const onMessage = (event) => {
+      if (event.source !== window) return;
+      const d = event.data;
+      if (!d || d.source !== "rt-subtitle-inject" || d.type !== "rt-subtitle-fetch-result" || d.requestId !== requestId) return;
+      window.removeEventListener("message", onMessage);
+      clearTimeout(timer);
+      resolve(d.ok ? { ok: true, body: String(d.body || ""), error: "" } : { ok: false, body: "", error: d.error || "页面代取失败" });
+    };
+    const timer = setTimeout(() => {
+      window.removeEventListener("message", onMessage);
+      resolve({ ok: false, body: "", error: "页面代取超时" });
+    }, 20000);
+    window.addEventListener("message", onMessage);
+    window.postMessage({ source: "rt-subtitle-content", type: "rt-subtitle-fetch", requestId, url }, "*");
+  });
+}
+
+async function fetchSubtitleText(url) {
+  const fromBackground = await fetchSubtitleDoc(url);
+  if (fromBackground.ok) return fromBackground;
+  const fromPage = await fetchSubtitleViaPage(url);
+  return fromPage.ok ? fromPage : fromBackground;
+}
+
+// HLS 字幕：主播放列表用 EXT-X-MEDIA 列出各语言的字幕子列表，子列表再列出若干 WebVTT 分片。
+// 这里顺着取到最终的 WebVTT 文本；普通字幕文件原样返回。
+async function resolveSubtitleBody(url, res, depth = 0) {
+  const text = String(res.body || "").replace(/^\uFEFF/, "");
+  if (!text.startsWith("#EXTM3U")) return res;
+  if (depth >= 2) throw new Error("字幕播放列表层级过深");
+  const lines = text.split(/\r?\n/).map((line) => line.trim());
+  const tracks = [];
+  for (const line of lines) {
+    if (!line.startsWith("#EXT-X-MEDIA") || !/TYPE=SUBTITLES/.test(line)) continue;
+    const uri = line.match(/\bURI="([^"]+)"/);
+    if (uri) tracks.push({ uri: uri[1], lang: (line.match(/\bLANGUAGE="([^"]*)"/) || [])[1] || "", isDefault: /DEFAULT=YES/.test(line) });
+  }
+  if (tracks.length) {
+    // 不做语言优先级：取播放列表里标记为默认的字幕轨，没有标记则取第一条
+    const picked = tracks.find((t) => t.isDefault) || tracks[0];
+    const trackUrl = new URL(picked.uri, url).toString();
+    const track = await fetchSubtitleText(trackUrl);
+    if (!track.ok) return track;
+    return resolveSubtitleBody(trackUrl, track, depth + 1);
+  }
+  const segments = lines.filter((line) => line && !line.startsWith("#"));
+  if (!segments.length) throw new Error("字幕播放列表为空");
+  if (segments.length > 3000) throw new Error("字幕分片数量异常");
+  const parts = [];
+  // 分片并发取回（每批 8 个），保持原顺序
+  for (let i = 0; i < segments.length; i += 8) {
+    const batch = segments.slice(i, i + 8).map((segment) => fetchSubtitleText(new URL(segment, url).toString()));
+    const results = await Promise.all(batch);
+    results.forEach((part) => { if (part.ok) parts.push(String(part.body || "").replace(/^\uFEFF/, "")); });
+  }
+  if (!parts.length) throw new Error("字幕分片获取失败");
+  return { ok: true, body: parts.join("\n\n"), error: "" };
+}
+
 // YouTube captionTracks 主动探测（inject.js 在 MAIN world 读取播放器内部状态）
 let webProbeSeq = 0;
 function probeYouTubeTracks() {
   return new Promise((resolve) => {
     const requestId = ++webProbeSeq;
-    const onMessage = (event) => {
+      const onMessage = (event) => {
       if (event.source !== window) return;
       const d = event.data;
       if (!d || d.source !== "rt-subtitle-inject" || d.type !== "rt-subtitle-tracks" || d.requestId !== requestId) return;
@@ -1974,10 +2045,11 @@ function probeYouTubeTracks() {
       clearTimeout(timer);
       resolve(Array.isArray(d.tracks) ? d.tracks : []);
     };
+    // TED 首次探测需要请求播放器数据接口，留出足够时间
     const timer = setTimeout(() => {
       window.removeEventListener("message", onMessage);
       resolve([]);
-    }, 800);
+    }, 3000);
     window.addEventListener("message", onMessage);
     window.postMessage({ source: "rt-subtitle-content", type: "rt-subtitle-probe", requestId }, "*");
   });
@@ -2028,26 +2100,45 @@ async function autoEnableYouTubeSubtitle() {
   return result;
 }
 
-// 优先人工字幕（非 asr），同优先级下偏好中/英文轨道
+// 字幕语言跟随网站，不做语言优先级：
+// 1. 播放器里当前选中的轨道（用户在网站上选的语言）优先，选什么就用什么；
+// 2. 没有选中时，取与网站界面语言一致的那条；
+// 3. 再没有，取列表里的第一条。
 function pickYouTubeTrack(tracks) {
-  const usableTracks = tracks.filter((track) => !(track.kind === "asr" && /^zh(?:-|$)/i.test(track.lang || "")));
-  if (!usableTracks.length) return null;
-  const score = (t) =>
-    (t.kind === "asr" ? 0 : 2) + (/^zh/i.test(t.lang || "") ? 1.5 : /^en/i.test(t.lang || "") ? 1 : 0);
-  return usableTracks.slice().sort((a, b) => score(b) - score(a))[0];
+  if (!Array.isArray(tracks) || !tracks.length) return null;
+  const selected = tracks.find((track) => track.selected);
+  if (selected) return selected;
+  // 用户没有选择时才排除 YouTube 的中文 AI 字幕（中文自动生成质量差，且扩展面向英文学习）
+  const candidates = tracks.filter((track) => !(track.kind === "asr" && /^zh(?:-|$)/i.test(track.lang || "")));
+  if (!candidates.length) return null;
+  const uiLanguage = (document.documentElement.lang || "").toLowerCase().split("-")[0];
+  return candidates.find((track) => (track.lang || "").toLowerCase().startsWith(uiLanguage)) || candidates[0];
 }
 
 async function loadWebSubtitles(url, label = "") {
   setStatus(`正在获取网站字幕${label ? `（${label}）` : ""}…`);
-  const res = await fetchSubtitleDoc(url);
+  const res = await fetchSubtitleText(url);
   if (!webSubtitlesEnabled) return; // 期间方案已被切换/停止，丢弃迟到结果
-  if (!res.ok) {
+  let doc = res;
+  let resolveError = "";
+  if (res.ok) {
+    try {
+      doc = await resolveSubtitleBody(url, res);
+    } catch (error) {
+      resolveError = error?.message || String(error);
+    }
+    if (!webSubtitlesEnabled) return;
+  }
+  // 已经加载到字幕后，又检测到别的字幕地址（如推荐位的预告片）但取不到或解析不了：保留现有字幕，不提示
+  if (webCues && (!doc.ok || resolveError)) return;
+  if (!doc.ok || resolveError) {
     webLoadedUrl = null;
-    setStatus(`网站字幕获取失败：${res.error || "未知错误"}`);
+    setStatus(`网站字幕获取失败：${resolveError || doc.error || "未知错误"}`);
     return;
   }
-  const cues = parseSubtitleDocument(res.body, url);
+  const cues = parseSubtitleDocument(doc.body, url);
   if (!cues || !cues.length) {
+    if (webCues) return;
     webLoadedUrl = null;
     setStatus("网站字幕：未能解析出字幕内容");
     return;
@@ -2480,6 +2571,20 @@ window.addEventListener("message", (event) => {
   } else if (d.type === "rt-subtitle-button-state" && d.state) {
     webButtonState = d.state;
     if (!webSubtitlesEnabled) return;
+    // YouTube：播放器里切换字幕语言后，换成新选中的那条轨道
+    if (d.state.site === "youtube" && webCues) {
+      const selected = Array.isArray(d.state.tracks)
+        ? d.state.tracks.find((track) => track.selected && track.baseUrl)
+        : null;
+      if (selected) {
+        const url = selected.baseUrl + (selected.baseUrl.includes("?") ? "&" : "?") + "fmt=json3";
+        if (url !== webLoadedUrl) {
+          void loadWebSubtitles(url, selected.name || selected.lang).catch((error) => {
+            setStatus(`网站字幕加载失败：${error?.message || error}`);
+          });
+        }
+      }
+    }
     if (d.state.site === "bilibili") {
       if (!d.state.available) {
         setStatus("Bilibili 字幕按钮暂不可用，等待播放器加载");
@@ -2499,14 +2604,27 @@ document.addEventListener("yt-navigate-finish", () => {
   }, 500);
 });
 
-// ---------- 旁路捕获（方案A） ----------
+// ---------- 旁路捕获 ----------
+// 选择当前正在观看的视频：排除画面显示尺寸为 0 的，优先取正在播放的，
+// 再按画面显示面积取最大，分辨率只在面积相同时作为参考。
+// 全部处于暂停时仍从剩下的视频里选，这样暂停时字幕高亮和点行跳转不会失效。
 function findBestVideo() {
-  const vids = Array.from(document.querySelectorAll("video"));
-  if (!vids.length) return null;
-  return vids.reduce((a, b) => {
-    const wa = a.videoWidth * a.videoHeight, wb = b.videoWidth * b.videoHeight;
-    return wb > wa ? b : a;
-  });
+  const candidates = Array.from(document.querySelectorAll("video"))
+    .map((video) => {
+      const rect = video.getBoundingClientRect();
+      return {
+        video,
+        area: rect.width * rect.height,
+        resolution: video.videoWidth * video.videoHeight,
+        playing: !video.paused && !video.ended,
+      };
+    })
+    .filter((item) => item.area > 0);
+  if (!candidates.length) return null;
+  const playing = candidates.filter((item) => item.playing);
+  const pool = playing.length ? playing : candidates;
+  pool.sort((a, b) => (b.area - a.area) || (b.resolution - a.resolution));
+  return pool[0].video;
 }
 
 function onVideoPlay() {
@@ -2548,7 +2666,15 @@ function scheduleCaptureRestart(reason) {
   }, 0);
 }
 
-function onVideoReady() {
+function onVideoReady(event) {
+  // 视频切换到新的时间轴（<video> 加载了新的媒体资源，播放进度回到新资源起点）：
+  // 已经识别的音频时间不再对应现在的播放进度，按新时间轴重建识别。
+  // 只认 loadedmetadata：向后跳转（回看旧字幕）时播放器缓冲恢复也会触发 canplay，
+  // 那是同一条时间轴上的正常跳转，必须交给 onSeeked 的回放逻辑处理。
+  if (event?.type === "loadedmetadata" && recording && Number.isFinite(recognizedUntil) && (highlightVideo.currentTime || 0) < recognizedUntil - 1) {
+    requestRecognitionRestart("视频已切换到新的时间轴，等待 ASR 重启后继续识别");
+    return;
+  }
   if (!highlightVideo?.paused && !recording && !startingCapture && autoStartEnabled && isAsrMode(currentMode)) startCapture(true);
 }
 
@@ -2640,22 +2766,13 @@ function i16ToB64(i16) {
   return btoa(s);
 }
 
-function requestFallbackB(reason) {
-  if (fallbackAttempted) return;
-  fallbackAttempted = true;
-  setStatus(`方案A不可用（${reason}），正在尝试方案B…`);
-  chrome.runtime.sendMessage({ type: "START_B", reason });
-}
-
 // 内置方案直连通道：worker 事件经 offscreen port 直达（不经 background broadcast）
 function onLocalAsrPortMessage(data) {
   if (!data || !data.event) return;
   const ev = data.event;
   if (ev.type === "subtitle.partial" || ev.type === "subtitle.final" || ev.type === "subtitle.revise") {
-    // The bundled 20M Zipformer is normalized to lowercase. Keep correction
-    // text as returned by the selected backend so Moonshine can restore case
-    // and punctuation while replacing the local line.
-    const text = ev.text && ev.type !== "subtitle.revise" ? ev.text.toLowerCase() : ev.text;
+    // 内置模型只在本机识别，字幕统一输出小写
+    const text = ev.text ? ev.text.toLowerCase() : ev.text;
     if (!waitingForSessionRestart) renderSubtitle(text ? { ...ev, text } : ev);
   } else if (ev.type === "session.ready") {
     // #region debug-point direct-ready
@@ -2719,14 +2836,14 @@ async function startCapture(automatic = false) {
     stream = v.captureStream ? v.captureStream() : v.mozCaptureStream();
   } catch (err) {
     startingCapture = false;
-    requestFallbackB(`${err.name}: ${err.message}`);
+    setStatus(`无法采集视频声音（${err.name}: ${err.message}）`);
     return;
   }
   const audioTracks = stream.getAudioTracks();
   if (!audioTracks.length) {
     stream.getTracks().forEach((track) => track.stop());
     startingCapture = false;
-    requestFallbackB("捕获的流没有音轨");
+    setStatus("视频没有可采集的音轨");
     return;
   }
 
@@ -2784,7 +2901,6 @@ async function startCapture(automatic = false) {
     captureSilentSince = null;
     captureRestartScheduled = false;
     beginRecognitionSession();
-    fallbackAttempted = false;
 
     workletNode.port.onmessage = (event) => {
       if (!recording || !port || videoPaused || videoEl?.seeking) return;
@@ -2792,6 +2908,27 @@ async function startCapture(automatic = false) {
       const samples = payload.samples instanceof Float32Array
         ? payload.samples
         : new Float32Array(payload.samples || payload);
+      // 卡顿检测：视频没有被暂停、也没有在跳转，但播放进度不再前进（缓冲中）。
+      // 这期间音频图仍在运行，采集流输出的是补位静音而不是视频里的真实音频：
+      // 不发送、不计入时间轴，否则字幕时间会随卡顿时长整体超前于播放进度。
+      // 时间戳始终只由真实音频块累加，不用播放进度去校正（那会把处理延迟叠进时间轴）。
+      const videoTime = Number(videoEl?.currentTime);
+      const advancing = Number.isFinite(videoTime) && (stallVideoTime === null || videoTime > stallVideoTime + 0.005);
+      if (advancing) {
+        if (stallDropping) {
+          dbg("stall-end", { droppedSeconds: Number((stallAudioSeconds - 0.5).toFixed(2)), videoTime: Number(videoTime.toFixed(2)) });
+        }
+        stallVideoTime = videoTime;
+        stallAudioSeconds = 0;
+        stallDropping = false;
+      } else if (Number.isFinite(videoTime)) {
+        stallAudioSeconds += samples.length / ASR_SAMPLE_RATE;
+        // 采集链路有少量延迟：卡顿刚开始时到达的音频仍可能是卡顿前的真实声音，宽限 0.5s 后再丢弃
+        if (stallAudioSeconds >= 0.5) {
+          stallDropping = true;
+          return;
+        }
+      }
       if (waitingForSessionRestart) {
         // 流重置等待期：不丢弃音频，先本地缓冲（含采集时刻），reset 完成后补发
         restartBuffer.push({
@@ -2858,11 +2995,11 @@ async function startCapture(automatic = false) {
     capturePlaybackRate = Math.max(0.25, Number(v.playbackRate) || 1);
     startingCapture = false;
     bindHighlightVideo();
-    setStatus("方案A运行中 PCM@" + ASR_SAMPLE_RATE + "Hz（源 " + actx.sampleRate + "Hz）· 等待首帧音频");
+    setStatus("音频采集中 PCM@" + ASR_SAMPLE_RATE + "Hz（源 " + actx.sampleRate + "Hz）· 等待首帧音频");
   } catch (error) {
     startingCapture = false;
     stopCapture();
-    requestFallbackB(`${error.name || "AudioWorklet"}: ${error.message || error}`);
+    setStatus(`音频采集失败（${error.name || "AudioWorklet"}: ${error.message || error}）`);
   }
 }
 
@@ -2961,6 +3098,7 @@ function requestRecognitionRestart(statusText) {
   dbg("req-restart", { pos: Number((videoEl?.currentTime || 0).toFixed(2)), boundary: Number((replayBoundary ?? recognizedUntil ?? 0).toFixed(2)), key: subtitleSessionKey });
   // #endregion
   waitingForSessionRestart = true;
+  restartRequestedAt = Date.now();
   pausedRecog = true;
   // 不再挂起 AudioContext：重置窗口内继续采集并缓冲到 restartBuffer，
   // session-reset 后按新时间轴补发，消除音频空洞。
@@ -3002,10 +3140,12 @@ function stopCapture() {
   captureAudioOrigin = null;
   capturePlaybackRate = 1;
   waitingForSessionRestart = false;
-  fallbackAttempted = false;
   captureSilentSince = null;
   captureRestartScheduled = false;
   restartBuffer = [];
+  stallVideoTime = null;
+  stallAudioSeconds = 0;
+  stallDropping = false;
   freezeOpenPartials(); // 停止采集也保留正在推理的文字（记录不删）
   // 注意：不清 currentMode。采集中断（视频元素切换、后台断线等）不等于方案退出，
   // 保留激活态让 onVideoPlay 自动重建采集；方案退出由 interruptCurrentMode/stopCurrentMode 负责。
@@ -3076,9 +3216,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
     }
   } else if (msg.type === "ASR_STATUS") {
-    // 状态行只显示用户可感知的会话状态（被占用/被接管/错误/重连/重置/兜底）。
+    // 状态行只显示用户可感知的会话状态（被占用/被接管/错误/重连/重置）。
     // worker IP、WS URL、采样率、延迟与修正队列等诊断细节只进后台日志，不再刷面板状态行。
-    if (["busy", "stopped", "error", "reconnecting", "session-reset", "asr-gap", "fallback"].includes(msg.state)) {
+    if (["busy", "stopped", "error", "reconnecting", "session-reset", "asr-gap"].includes(msg.state)) {
       setStatus(msg.text);
     }
     if (msg.state === "running" && recording && waitingForSessionRestart) {
@@ -3090,6 +3230,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       currentMode = null;
     }
     if (msg.state === "stopped") freezeOpenPartials();
+    // 流重置被服务端拒绝（如同一条 WS 上重复 session.start）：等不到 session-reset，
+    // 等待期内所有音频都只会进缓冲、不再送识别。改为整条采集链路重建。
+    if (msg.state === "error" && recording && waitingForSessionRestart) {
+      restartRecognitionFromCurrentTime("ASR 流重置失败，重建采集");
+    }
     if (msg.state === "session-reset" && recording) {
       if (waitingForSessionRestart) {
         completeRecognitionRestart();
@@ -3102,9 +3247,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         beginRecognitionSession();
         flushRestartBuffer();
       }
-    }
-    if (msg.state === "fallback" && /暂不支持|失败/.test(msg.text || "")) {
-      fallbackAttempted = false;
     }
   } else if (msg.type === "START_A") {
     // popup 触发：按当前 storage 中的 ASR 模式（内置/WS）启动方案
@@ -3177,6 +3319,10 @@ setInterval(() => {
   if (isAsrMode(currentMode) && autoStartEnabled && !recording && !startingCapture
       && highlightVideo && !highlightVideo.paused) {
     startCapture(true);
+  }
+  // 流重置请求长时间没有任何回应：不能永远停在等待期（期间音频不会送识别）
+  if (recording && waitingForSessionRestart && Date.now() - restartRequestedAt > 8000) {
+    restartRecognitionFromCurrentTime("ASR 流重置超时，重建采集");
   }
   if (location.href !== webLastHref) onSpaNavigate(); // B站/通用 SPA 路由变化
   // 兜底：实时对话面板不在显示（关闭/隐藏/被移除）时，会话绝不允许在后台运行。

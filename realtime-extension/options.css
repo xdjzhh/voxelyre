@@ -56,6 +56,13 @@ code { color: #8b6900; }
 .ghost-button { flex: none; height: 38px; padding: 0 14px; color: #53677f; border: 1px solid #d9e7f7; border-radius: 9px; background: rgba(255,255,255,.84); font-size: 14px; font-weight: 600; white-space: nowrap; transition: color .15s ease, border-color .15s ease, background .15s ease; }
 .ghost-button:hover { color: #8b6900; border-color: #f0cf4d; background: #fff9db; }
 
+/* 生效网站列表 */
+.site-list { margin: 0; padding: 0; list-style: none; }
+.site-item { display: flex; align-items: center; gap: 12px; padding: 13px 0; border-bottom: 1px solid rgba(214,231,248,.7); }
+.site-item:last-child { border-bottom: 0; padding-bottom: 2px; }
+.site-name { color: #243449; font-size: 16px; font-weight: 600; }
+.site-host { margin-left: auto; color: #8a9bb0; font-size: 14px; }
+
 .page-footer { padding: 6px 4px 18px; color: #7d95ae; font-size: 12px; text-align: center; }
 
 /* 收藏回顾卡片：每条收藏一张，条与条之间留出间距 */
