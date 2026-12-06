@@ -1731,8 +1731,9 @@ function renderSubtitle(j) {
   const timeEl = line.querySelector(".rt-time");
   if (timeEl.textContent !== formatTime(startSec)) timeEl.textContent = formatTime(startSec);
   // 未定稿 "…"；第一遍实时结果（尚未修正）"↻"；修正后（或回放已修正的记录）才是 "✓"
-  // 内置模型只在本机识别、没有第二遍修正，定稿即最终结果，直接显示 "✓"
-  const isCorrected = isRevision || Boolean(j.revised) || (currentMode === "local" && isFinal);
+  // 内置模型只在本机识别、没有第二遍修正，定稿即最终结果，直接显示 "✓"；
+  // 网站字幕是现成的文本，不存在修正，同样直接显示 "✓"
+  const isCorrected = isRevision || Boolean(j.revised) || ((currentMode === "local" || currentMode === "web") && isFinal);
   const prefix = isCorrected ? "✓ " : (isFinal ? "↻ " : "… ");
   const fullText = j.text || "";
   const textEl = line.querySelector(".rt-text");

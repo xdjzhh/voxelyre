@@ -51,14 +51,18 @@
     } catch (_e) {}
   }
 
-  function reportSubtitleUrl(rawUrl) {
+  // fromPlayer=true 表示是播放器自己发出的请求（经 fetch/XHR 钩子捕获）。
+  // 播放器会反复请求同一个字幕文件（如字幕语言 A→B→A 切回 A 时），这类请求每次都要上报，
+  // content script 据此换回对应语言的字幕；页面数据里扫到的地址只上报一次。
+  function reportSubtitleUrl(rawUrl, fromPlayer = false) {
     const url = normalizeUrl(rawUrl);
-    if (!url || seen.has(url)) return;
+    if (!url) return;
+    if (!fromPlayer && seen.has(url)) return;
     // TED 走专门的字幕探测（见 getTedCaptionTracks）。播放器自己请求字幕文件时（用户选了某个语言）
     // 仍然上报该文件地址，content script 会优先使用它。
     if (SITE === "ted" && !/\.vtt(\?|$)|\/subtitles?\//i.test(url)) return;
     if (isM3u8(url) && !/\/subtitles?\//i.test(url)) {
-      void checkPlaylist(url);
+      if (!seen.has(url)) void checkPlaylist(url);
       return;
     }
     announce(url);
@@ -106,7 +110,7 @@
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     try {
       if (typeof url === "string" && SUBTITLE_URL_RE.test(url)) {
-        reportSubtitleUrl(url);
+        reportSubtitleUrl(url, true);
       }
     } catch (_e) {}
     return origOpen.call(this, method, url, ...rest);
@@ -131,7 +135,7 @@
     window.fetch = function (input, init) {
       try {
         const url = typeof input === "string" ? input : (input && input.url) || null;
-        if (url && SUBTITLE_URL_RE.test(url)) reportSubtitleUrl(url);
+        if (url && SUBTITLE_URL_RE.test(url)) reportSubtitleUrl(url, true);
       } catch (_e) {}
       return origFetch.call(this, input, init).then((response) => {
         try {
