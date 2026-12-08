@@ -180,6 +180,7 @@
     if (data.contextual_analysis) {
       aiText(result, "rt-word-ai-note", data.contextual_analysis).prepend(makeAiLabel("场景解析"));
     }
+    // 单词、短语、短句共用同一套返回结构，例句都是 {source, target}
     const examples = (Array.isArray(data.examples) ? data.examples : []).filter((example) => example?.source);
     if (examples.length) {
       const list = element("div", "rt-word-ai-examples");

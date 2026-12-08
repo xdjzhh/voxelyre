@@ -1003,7 +1003,8 @@ function queryWordTag(wordTag) {
   closeWordExplainPanel();
   selectWordRange(wordTag, wordTag);
   showWordExplainPanel([wordTag]);
-  querySubtitleDatabase({ ...info, selectionMode: "single" });
+  // 单词的 AI 解释和短语/短句一样带上下文：在词标签被重新渲染之前先取好所在句及前后句
+  querySubtitleDatabase({ ...info, selectionMode: "single", context: buildSelectionContext([wordTag]) });
 }
 
 function setupWordSelection(root) {
@@ -1060,6 +1061,8 @@ function setupWordSelection(root) {
       const infos = state.selected.map(getWordInfo).filter(Boolean);
       if (!infos.length) return;
       suppressWordClickUntil = Date.now() + 500;
+      // 先显示卡片再查询：查询期间卡片里显示等待动画
+      showWordExplainPanel(state.selected);
       querySubtitleDatabase({
         segmentId: infos[0].segmentId,
         word: infos.map((info) => info.word).join(" "),
@@ -1070,7 +1073,6 @@ function setupWordSelection(root) {
         selectionMode: "multi",
         context: buildSelectionContext(state.selected),
       });
-      showWordExplainPanel(state.selected);
     };
 
     state.timer = setTimeout(activate, 280);
@@ -1525,25 +1527,33 @@ function appendAiText(box, className, text) {
   return row;
 }
 
-// 多词短语/短句的 AI 解释：词典结果优先，AI 作为补充，点击才请求
+// 等待动画：三个依次起伏的圆点。词典查询和 AI 解释共用同一样式
+function createWordLoading(text) {
+  const loading = document.createElement("div");
+  loading.className = "rt-word-ai-loading";
+  loading.setAttribute("aria-label", text);
+  const dots = document.createElement("span");
+  dots.className = "rt-word-ai-dots";
+  for (let i = 0; i < 3; i += 1) dots.appendChild(document.createElement("span")).className = "rt-word-ai-dot";
+  const label = document.createElement("span");
+  label.className = "rt-word-ai-loading-text";
+  label.textContent = text;
+  loading.append(dots, label);
+  return loading;
+}
+
+// 词典查询 / AI 解释的入口词与短语/短句一致：词典结果优先，AI 作为补充，点击才请求
 function renderAiExplain({ text, context, seq }) {
   const box = document.createElement("div");
   box.className = "rt-word-ai";
   const button = document.createElement("button");
   button.type = "button";
   button.className = "rt-word-ai-btn";
-  button.textContent = "AI 解释";
+  button.textContent = "场景解析";
   button.addEventListener("click", async (event) => {
     event.stopPropagation();
     box.querySelector(".rt-word-ai-status")?.remove();
-    // 等待动画：三个依次起伏的圆点，替代按钮
-    const loading = document.createElement("div");
-    loading.className = "rt-word-ai-loading";
-    loading.setAttribute("aria-label", "AI 正在思考");
-    loading.innerHTML = `
-      <span class="rt-word-ai-dots"><span class="rt-word-ai-dot"></span><span class="rt-word-ai-dot"></span><span class="rt-word-ai-dot"></span></span>
-      <span class="rt-word-ai-loading-text">AI 正在思考…</span>
-    `;
+    const loading = createWordLoading("AI 正在思考…");
     box.appendChild(loading);
     button.hidden = true;
     const res = await lookupAiExplain({ text, context, from: detectSourceLanguage(text) });
@@ -1551,7 +1561,7 @@ function renderAiExplain({ text, context, seq }) {
     if (seq !== wordQuerySeq || !box.isConnected) return;
     if (!res.ok) {
       button.hidden = false;
-      appendAiText(box, "rt-word-ai-status", `AI 解释失败：${res.error}`);
+      appendAiText(box, "rt-word-ai-status", `场景解析失败：${res.error}`);
       return;
     }
     const data = res.data && typeof res.data === "object" ? res.data : {};
@@ -1576,14 +1586,21 @@ async function querySubtitleDatabase(payload) {
   const seq = ++wordQuerySeq;
   setWordFavorite(false);
 
+  // 查询期间不保留上一次的结果：卡片内容先换成等待动画，拿到结果后再显示
+  const body = wordExplainPanel?.querySelector(".rt-word-explain-body");
+  if (!body) return;
+  const pendingCard = document.createElement("div");
+  pendingCard.className = "rt-word-card";
+  pendingCard.appendChild(createWordLoading("正在查询翻译…"));
+  body.replaceChildren(pendingCard);
+  positionWordExplainPanel();
+
   // 多选的内容整体当作一个短语或短句，只查一次，不拆成单个词
   const text = words.join(" ");
   // 查询目标：选中的是中文就查成英文，其余语言都查成中文
   const res = await lookupWord(text, detectSourceLanguage(text) === "Chinese" ? "English" : "");
   if (seq !== wordQuerySeq) return;
 
-  const body = wordExplainPanel?.querySelector(".rt-word-explain-body");
-  if (!body) return;
   body.replaceChildren();
   if (res.found) {
     body.appendChild(VoxelyreWordCard.renderWordCard(res.data, { onSpeak: playPronunciation }));
@@ -1591,11 +1608,13 @@ async function querySubtitleDatabase(payload) {
   } else {
     const status = document.createElement("div");
     status.className = "rt-word-status";
-    status.textContent = res.ok ? `所有词典均未找到：${text}` : `查询失败：${res.error}`;
+    status.textContent = res.ok ? `所有词典均未找到：${text}` : "翻译与解释失败";
     body.appendChild(status);
-    setStatus(status.textContent);
+    // 失败原因只写入扩展日志，卡片上不显示
+    setStatus(res.ok ? status.textContent : `翻译与解释失败：${res.error}`);
   }
-  if (multi) body.appendChild(renderAiExplain({ text, context: payload.context || "", seq }));
+  // 单词和短语/短句一样，词典结果下方都提供 AI 解释
+  body.appendChild(renderAiExplain({ text, context: payload.context || "", seq }));
 
   const data = res.found && res.data && typeof res.data === "object" ? { ...res.data } : {};
   delete data.tried;
