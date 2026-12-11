@@ -577,7 +577,7 @@ async function startTalkSession() {
         sampleRate: 16000,
         mode: talkMode,
         videoContext: talkMode === "context" ? buildTalkVideoContext() : "",
-      // 到目前为止的全部字幕：中继在会话开始时按长度决定直接放进提示词，还是先总结成视频概要
+      // 到当前播放位置为止最近的 4000 字符字幕：中继会把标题截到 500 字符、字幕截到最后 4000 字符（只截断不拒绝）
       videoTranscript: talkMode === "context" ? buildTalkVideoTranscript() : "",
         modalities: ["text", "audio"],
         inputAudioTranscription: true,
@@ -745,8 +745,9 @@ function toggleTalkPanel() {
 
 // 实时对话模式："context"（发送视频上下文）| "chat"（闲聊，不发送），由中继按模式选择提示词
 const TALK_MODE_KEY = "talkMode";
-// 上下文对话发送给中继的字幕上限（字符）：当前播放位置之前的全部字幕
-const TALK_TRANSCRIPT_MAX_CHARS = 60000;
+// 上下文对话发送给中继的字幕上限（字符）：到当前播放位置为止最近的一段字幕。
+// 中继把标题和字幕合计截到 4500 字符以内（只截断不拒绝），提示词里最多放 4000 字符
+const TALK_TRANSCRIPT_MAX_CHARS = 4000;
 let talkModeLoaded = null;
 let talkModePickedByUser = false;
 
@@ -783,7 +784,7 @@ function buildTalkVideoContext() {
   return `视频标题：${title || "未知"}`;
 }
 
-// 到目前为止的全部字幕（按时间顺序）。中继按长度决定：短的话直接放进提示词，长的话先总结成视频概要
+// 到当前播放位置为止、最近的 TALK_TRANSCRIPT_MAX_CHARS 个字符的字幕（按时间顺序），直接放进实时对话的提示词
 function buildTalkVideoTranscript() {
   const now = Number(videoEl?.currentTime);
   const lines = [];
@@ -799,7 +800,11 @@ function buildTalkVideoTranscript() {
     if (chars >= TALK_TRANSCRIPT_MAX_CHARS) break;
   }
   talkLog("video transcript built", { mode: currentMode, cueCount: lines.length, chars });
-  return lines.reverse().join("\n");
+  const transcript = lines.reverse().join("\n");
+  // 最后一条字幕较长，或者单条字幕就超过上限时，截掉开头，保证发给中继的不超过上限
+  return transcript.length > TALK_TRANSCRIPT_MAX_CHARS
+    ? transcript.slice(-TALK_TRANSCRIPT_MAX_CHARS)
+    : transcript;
 }
 
 async function restartTalkSession() {

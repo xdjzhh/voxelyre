@@ -1,7 +1,12 @@
-# Build context whitelist: only what docker/Dockerfile COPYs (context = ASR_GOLANG root).
+# Build context whitelist: what docker/Dockerfile needs.
+# The Go gateway is compiled inside the image (gateway-build stage), so the Go sources are included;
+# the C++ worker sources and the sherpa-onnx tarball are compiled/unpacked in the runtime stage.
 *
 !docker/Dockerfile
 !docker/sherpa-cuda-linux.tar.bz2
-!docker/asr-gateway-linux
+!go.mod
+!go.sum
+!cmd/
+!internal/
 !workers/cpp/real_worker.cpp
 !workers/cpp/worker_protocol.hpp

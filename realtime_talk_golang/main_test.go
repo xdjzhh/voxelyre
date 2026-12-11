@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // 第一把 Key 被限流（429）后进入冷却，本次换第二把 Key；之后的请求不再碰第一把
@@ -55,11 +58,13 @@ func TestFetchBriefCoolsRateLimitedKey(t *testing.T) {
 	}
 }
 
-// 字幕不超过 4000 字符时原文直接进提示词；超过时用视频概要，概要写超了截到 2000 字符
-func TestVideoKnowledgeUsesBriefForLongTranscript(t *testing.T) {
+// 视频概要已停用：字幕再长也不调用模型，只把最接近当前播放位置（末尾）的 4000 字符放进提示词
+func TestVideoKnowledgeKeepsRecentTranscriptWithoutBrief(t *testing.T) {
+	var hits atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"` + strings.Repeat("概", maxBriefRunes+50) + `"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"视频概要"}}]}`))
 	}))
 	defer server.Close()
 	config := `{"brief":{"strategy":"sequential","models":[{"url":"` + server.URL + `","model":"test-model","apiKey":"test"}]}}`
@@ -69,37 +74,53 @@ func TestVideoKnowledgeUsesBriefForLongTranscript(t *testing.T) {
 	}
 	t.Setenv("AI_CHAINS_PATH", path)
 
-	long := strings.Repeat("字", maxDirectTranscriptRunes+1)
-	got := videoKnowledge("session-knowledge", long)
-	if !strings.HasPrefix(got, "【视频概要】") {
-		t.Fatalf("long transcript: got %q..., want a brief", firstRunes(got, 20))
+	// 前半段是较早的字幕，后半段是最接近当前播放位置的字幕；提示词里只能出现后半段
+	recent := strings.Repeat("新", maxTranscriptRunes)
+	got := videoKnowledge("session-knowledge", strings.Repeat("旧", 3000)+recent)
+	if want := transcriptBlock + recent; got != want {
+		t.Fatalf("long transcript: got %d runes starting with %q..., want the header and exactly the last %d runes of the transcript", len([]rune(got)), firstRunes(got, 40), maxTranscriptRunes)
 	}
-	if body := strings.TrimPrefix(got, "【视频概要】（根据到当前播放位置为止的全部字幕整理）\n"); len([]rune(body)) > maxBriefRunes {
-		t.Fatalf("brief has %d runes, want at most %d", len([]rune(body)), maxBriefRunes)
+	if count := hits.Load(); count != 0 {
+		t.Fatalf("brief model was called %d times, want 0 while the brief is disabled", count)
 	}
 }
 
-// 没有字幕时什么都不加；短字幕直接放原文；长字幕的概要失败时放最接近当前播放位置（末尾）的那段字幕
-func TestVideoKnowledgeWithoutBriefModel(t *testing.T) {
-	// 不存在的配置文件：没有可用模型，长字幕的概要一定失败
-	t.Setenv("AI_CHAINS_PATH", filepath.Join(t.TempDir(), "missing.json"))
-
+// 没有字幕时什么都不加；短字幕直接放原文
+func TestVideoKnowledgeKeepsShortTranscript(t *testing.T) {
 	if got := videoKnowledge("session-knowledge", "  "); got != "" {
 		t.Fatalf("empty transcript: got %q, want nothing", got)
 	}
-	for _, size := range []int{10, maxDirectTranscriptRunes} {
+	for _, size := range []int{10, maxTranscriptRunes} {
 		transcript := strings.Repeat("字", size)
 		if got := videoKnowledge("session-knowledge", transcript); got != transcriptBlock+transcript {
 			t.Fatalf("transcript of %d runes: got %q..., want the transcript itself", size, firstRunes(got, 40))
 		}
 	}
+}
 
-	// 前半段是较早的字幕，后半段是最接近当前播放位置的字幕；兜底只能带后半段
-	recent := strings.Repeat("新", maxDirectTranscriptRunes)
-	got := videoKnowledge("session-knowledge", strings.Repeat("旧", 3000)+recent)
-	want := "【视频字幕】（到当前播放位置为止的全部字幕过长，这里只保留了最接近当前播放位置的部分）\n" + recent
-	if got != want {
-		t.Fatalf("fallback: got %d runes starting with %q..., want exactly the last %d runes of the transcript", len([]rune(got)), firstRunes(got, 40), maxDirectTranscriptRunes)
+// 扩展端发来的视频标题和字幕分别截断，互不影响：标题只保留开头 500 字符，字幕保留最后 4000 字符
+func TestClipIncomingContext(t *testing.T) {
+	title := strings.Repeat("题", maxIncomingTitleRunes)
+	cases := []struct {
+		name                      string
+		title, transcript         string
+		wantTitle, wantTranscript string
+	}{
+		{name: "within the limits is kept as is", title: title, transcript: strings.Repeat("旧", 3000) + strings.Repeat("新", 1000), wantTitle: title, wantTranscript: strings.Repeat("旧", 3000) + strings.Repeat("新", 1000)},
+		{name: "long transcript keeps its last 4000 runes", title: title, transcript: strings.Repeat("旧", 3000) + strings.Repeat("新", 2000), wantTitle: title, wantTranscript: strings.Repeat("旧", 2000) + strings.Repeat("新", 2000)},
+		{name: "long title keeps its first 500 runes", title: strings.Repeat("题", 6000), transcript: strings.Repeat("字", 4000), wantTitle: strings.Repeat("题", 500), wantTranscript: strings.Repeat("字", 4000)},
+		{name: "short transcript does not give the title more room", title: strings.Repeat("题", 6000), transcript: strings.Repeat("字", 1000), wantTitle: strings.Repeat("题", 500), wantTranscript: strings.Repeat("字", 1000)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotTitle, gotTranscript := clipIncomingContext(tc.title, tc.transcript)
+			if gotTitle != tc.wantTitle || gotTranscript != tc.wantTranscript {
+				t.Fatalf("clipIncomingContext() kept %d title runes and %d transcript runes, want %d and %d", len([]rune(gotTitle)), len([]rune(gotTranscript)), len([]rune(tc.wantTitle)), len([]rune(tc.wantTranscript)))
+			}
+			if total := len([]rune(gotTitle)) + len([]rune(gotTranscript)); total > maxIncomingContextRunes {
+				t.Fatalf("clipped context has %d runes, want at most %d", total, maxIncomingContextRunes)
+			}
+		})
 	}
 }
 
@@ -161,5 +182,74 @@ func TestRegistryKeepsRealtimeConnectionsIsolated(t *testing.T) {
 	r.remove(first)
 	if r.get(first.realtimeSessionID) != nil || r.get(second.realtimeSessionID) != second {
 		t.Fatal("removing one realtime connection affected another")
+	}
+}
+
+// newWSPair 建立一条本地 WebSocket 连接，返回客户端一端和被服务端接受的一端
+func newWSPair(t *testing.T) (client *websocket.Conn, accepted *websocket.Conn) {
+	t.Helper()
+	acceptedCh := make(chan *websocket.Conn, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+			acceptedCh <- conn
+		}
+	}))
+	t.Cleanup(server.Close)
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	accepted = <-acceptedCh
+	t.Cleanup(func() { _ = accepted.Close() })
+	return client, accepted
+}
+
+// 扩展端不再使用的实时对话控制消息不转发给 Qwen：浏览器发来时只收到 unsupported_event，Qwen 一端收不到任何消息
+func TestRelayBrowserDoesNotForwardRealtimeControlEvents(t *testing.T) {
+	browser, browserEnd := newWSPair(t)
+	qwenClient, qwenEnd := newWSPair(t)
+	s := &session{realtimeSessionID: "relay-test", browser: browserEnd, qwen: qwenEnd, closed: make(chan struct{}), created: time.Now()}
+	done := make(chan struct{})
+	go func() {
+		relayBrowser(s, config{})
+		close(done)
+	}()
+
+	events := []string{"conversation.item.create", "response.create", "response.cancel", "input_audio_buffer.commit", "input_audio_buffer.clear"}
+	for _, typ := range events {
+		if err := browser.WriteJSON(map[string]any{"type": typ, "item": map[string]any{"content": strings.Repeat("长", 100)}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range events {
+		var event struct {
+			Type  string `json:"type"`
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := browser.ReadJSON(&event); err != nil {
+			t.Fatal(err)
+		}
+		if event.Type != "error" || event.Error.Code != "unsupported_event" {
+			t.Fatalf("got %+v, want error code %q", event, "unsupported_event")
+		}
+	}
+	// Qwen 一端在短时间内不应收到任何消息
+	_ = qwenClient.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	var forwarded map[string]any
+	if err := qwenClient.ReadJSON(&forwarded); err == nil {
+		t.Fatalf("event %v was forwarded to Qwen", forwarded["type"])
+	}
+
+	// 会话仍然可用：session.stop 照常结束转发
+	if err := browser.WriteJSON(map[string]any{"type": "session.stop"}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("relayBrowser did not stop after session.stop")
 	}
 }

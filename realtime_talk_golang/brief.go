@@ -18,14 +18,18 @@ import (
 )
 
 // 提示词里关于视频的内容（videoKnowledge）在上下文对话开始时生成一次，之后不再更新：
-// 到当前播放位置为止的字幕不超过 maxDirectTranscriptRunes 时，直接把字幕原文放进提示词；
-// 超过时先用 brief 链生成一份视频概要（不超过 maxBriefRunes），概要失败则退回最接近当前播放位置的那段字幕。
+// 现在只放视频标题和到当前播放位置为止、最近的 maxTranscriptRunes 个字符的字幕原文，不再生成视频概要。
+// 视频概要（brief）暂时停用：下面的 brief 链（配置读取、Key 冷却、模型调用）保留不动，要恢复时把 videoKnowledge 里注释掉的分支打开即可。
 // brief 链用哪些模型，由 ai-chains.json 决定：每次请求从「模型 × Key」里随机挑一个开始，
 // 失败就换下一个；被限流（HTTP 429 / 1302 / 1305）的 Key 冷却一段时间，期间直接跳过。
 const briefSystemPrompt = "你是视频学习助手。请根据给出的视频字幕，用中文写一份视频总结（不超过 1000 字），按视频讲解的顺序包含：视频主题、主要内容的要点、最后讲到的内容、可以和学习者讨论的 2 个具体角度。直接输出内容，不要标题和多余说明。"
 
-// 字幕不超过这个长度（字符）时，原文直接进提示词，不调用模型
-const maxDirectTranscriptRunes = 4000
+// 提示词里最多放多少个字符的字幕：超过时只保留最接近当前播放位置的那一段
+const maxTranscriptRunes = 4000
+
+// 扩展端发来的上下文长度上限（字符）：视频标题（videoContext）和字幕（videoTranscript）分别截断后的字符数合计不会超过这个数（见 clipIncomingContext）。
+// 用来防止有人绕过扩展，直接给中继发超长内容；正常的扩展最多只发 maxTranscriptRunes 个字符的字幕加上标题，这里留了一点余量
+const maxIncomingContextRunes = 4500
 
 // 视频概要的上限（字符）；模型写超了就截断。上限越大生成越慢，越容易超过每个目标的时限
 const maxBriefRunes = 1000
@@ -362,29 +366,49 @@ func tailRunes(text string, limit int) string {
 	return string(runes[len(runes)-limit:])
 }
 
-const transcriptBlock = "【视频字幕】（到当前播放位置为止的字幕原文，按时间顺序，越靠后越接近当前播放位置）\n"
+// 扩展端发来的视频标题（videoContext）的上限（字符）：超过时只保留开头的部分（见 clipIncomingContext）。
+// 正常的视频标题在 200 个字符以内，这个上限只会拦到绕过扩展发来的超长内容
+const maxIncomingTitleRunes = 500
 
-// videoKnowledge 返回追加到提示词里的视频内容（【视频字幕】或【视频概要】），没有字幕时返回空字符串。
-// 只在会话开始时调用一次：字幕短就放原文，长就放概要，概要失败时放最接近当前播放位置的那段字幕。
-// 日志只记录长度和选择结果，不输出提示词和字幕内容。
+// clipIncomingContext 分别截断扩展端发来的视频标题和字幕，两者互不影响：标题只保留开头 maxIncomingTitleRunes 个字符，
+// 字幕保留最接近当前播放位置的最后一部分（最多 maxTranscriptRunes 个字符），所以合计不会超过 maxIncomingContextRunes。
+// 只截断不拒绝：整条消息的大小由连接的读取上限负责
+func clipIncomingContext(title, transcript string) (string, string) {
+	titleRunes := []rune(title)
+	if len(titleRunes) > maxIncomingTitleRunes {
+		titleRunes = titleRunes[:maxIncomingTitleRunes]
+	}
+	return string(titleRunes), tailRunes(transcript, maxTranscriptRunes)
+}
+
+// 提示词里字幕块的标题行。视频较长时只保留了最后一段，所以要告诉模型这不一定是视频的全部内容
+var transcriptBlock = fmt.Sprintf("【视频字幕】（到当前播放位置为止的字幕原文，最多保留最近 %d 个字符；按时间顺序，越靠后越接近当前播放位置）\n", maxTranscriptRunes)
+
+// videoKnowledge 返回追加到提示词里的视频内容（【视频字幕】），没有字幕时返回空字符串。
+// 只在会话开始时调用一次：字幕不超过 maxTranscriptRunes 个字符时放原文，超过时只放最后（最接近当前播放位置）的那一段。
+// 日志只记录长度，不输出提示词和字幕内容。
 func videoKnowledge(sessionID, transcript string) string {
-	started := time.Now()
 	text := strings.TrimSpace(transcript)
 	if text == "" {
 		return ""
 	}
-	transcriptRunes := len([]rune(text))
-	if transcriptRunes <= maxDirectTranscriptRunes {
-		log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=transcript transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxDirectTranscriptRunes)
-		return transcriptBlock + text
-	}
-	log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=brief transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxDirectTranscriptRunes)
-	if brief := fetchBrief(sessionID, text); brief != "" {
-		log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=brief briefRunes=%d waitMs=%d", sessionID[:8], len([]rune(brief)), time.Since(started).Milliseconds())
-		return "【视频概要】（根据到当前播放位置为止的全部字幕整理）\n" + brief
-	}
-	log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=transcript_tail tailRunes=%d waitMs=%d (brief failed, using the end of the transcript)", sessionID[:8], maxDirectTranscriptRunes, time.Since(started).Milliseconds())
-	return "【视频字幕】（到当前播放位置为止的全部字幕过长，这里只保留了最接近当前播放位置的部分）\n" + tailRunes(text, maxDirectTranscriptRunes)
+	kept := tailRunes(text, maxTranscriptRunes)
+	log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=transcript transcriptRunes=%d keptRunes=%d limit=%d", sessionID[:8], len([]rune(text)), len([]rune(kept)), maxTranscriptRunes)
+	return transcriptBlock + kept
+
+	// 视频概要（brief）暂时停用，不再调用模型总结。要恢复时删除上面的 return，在函数开头加回 started := time.Now()，并打开下面这段：
+	// transcriptRunes := len([]rune(text))
+	// if transcriptRunes <= maxTranscriptRunes {
+	// 	log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=transcript transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxTranscriptRunes)
+	// 	return transcriptBlock + text
+	// }
+	// log.Printf("[REALTIME_TALK_CONTEXT] session=%s decision=brief transcriptRunes=%d limit=%d", sessionID[:8], transcriptRunes, maxTranscriptRunes)
+	// if brief := fetchBrief(sessionID, text); brief != "" {
+	// 	log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=brief briefRunes=%d waitMs=%d", sessionID[:8], len([]rune(brief)), time.Since(started).Milliseconds())
+	// 	return "【视频概要】（根据到当前播放位置为止的全部字幕整理）\n" + brief
+	// }
+	// log.Printf("[REALTIME_TALK_CONTEXT] session=%s result=transcript_tail tailRunes=%d waitMs=%d (brief failed, using the end of the transcript)", sessionID[:8], maxTranscriptRunes, time.Since(started).Milliseconds())
+	// return "【视频字幕】（到当前播放位置为止的全部字幕过长，这里只保留了最接近当前播放位置的部分）\n" + tailRunes(text, maxTranscriptRunes)
 }
 
 // contextKind 说明提示词里放的是哪种视频内容，只用于日志

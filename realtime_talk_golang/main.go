@@ -115,7 +115,6 @@ func newRealtimeSessionID() string {
 func jsonText(v any) []byte { data, _ := json.Marshal(v); return data }
 
 // 两种模式共用的规则；开场白和话题范围见 talkContextPrompt / talkChatPrompt
-const maxVideoContextRunes = 6000
 const talkBasePrompt = `你是 Voxelyre 视频学习工具里的英语口语陪练，正在和学习者进行语音对话。
 
 对话开始时由你先开口：用一两句友好地打个招呼，并按下面的模式说明带出第一个话题。问完就停下来等他回答。
@@ -149,9 +148,8 @@ const talkBasePrompt = `你是 Voxelyre 视频学习工具里的英语口语陪�
 10. 不要重复学习者刚说过的话，也不要每次都以“Great!”之类的夸奖开头。`
 
 const talkContextPrompt = `
-本次对话模式：视频上下文对话。消息末尾附有视频标题；此外还会附有【视频字幕】或【视频概要】中的一个（如果没有附，见下面的说明）。
-- 【视频字幕】是到当前播放位置为止的字幕原文，按时间顺序排列，越靠后越接近当前播放位置。
-- 【视频概要】是根据到当前播放位置为止的全部字幕整理的要点，用来了解视频的整体脉络和最后讲到的内容。
+本次对话模式：视频上下文对话。消息末尾附有视频标题；此外还会附有【视频字幕】（如果没有附，见下面的说明）。
+- 【视频字幕】是到当前播放位置为止最近的一段字幕原文（视频较长时只有最后一段），按时间顺序排列，越靠后越接近当前播放位置；不要把它当成视频从头到尾的全部内容。
 - 开场时直接从最接近当前播放位置的内容切入，例如就刚出现的人物、情节、观点或步骤向他提问。不要问他想聊什么，也不要让他选类型。
 - 先由你自己根据字幕判断视频属于哪一类，再用对应的方式带他练习；判断随时可以根据他后面说的话修改：
   - 讲解或知识类：请他用自己的话复述刚讲到的要点，再追问原因和例子。
@@ -167,7 +165,7 @@ const talkChatPrompt = `
 - 开场时由你直接抛出一个具体的轻松话题，例如生活、兴趣、旅行、食物、电影音乐、学习或工作，不要问他想聊什么。
 - 不要提到视频，也不要主动问任何和视频有关的内容；学习者自己想聊视频时可以顺着聊。`
 
-// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，其余一律按上下文对话处理；videoKnowledge 是字幕原文或视频概要（见 videoKnowledge()）
+// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，其余一律按上下文对话处理；videoKnowledge 是要追加的字幕块（见 videoKnowledge()）
 func talkInstructions(mode, videoContext, videoKnowledge string) string {
 	if mode == "chat" {
 		return talkBasePrompt + talkChatPrompt
@@ -198,12 +196,10 @@ func buildSessionUpdate(c config, start map[string]any, videoKnowledge string) m
 	}
 	voice := getenv("QWEN_REALTIME_VOICE", "longanqian_v3.1")
 	// 提示词只在这里维护（见 talkInstructions），不接受扩展端传入，保证改完重建容器即可生效。
-	// 扩展端只传模式、视频信息（标题）和到当前播放位置为止的全部字幕，字幕按长度决定直接进提示词还是先总结（见 videoKnowledge）
+	// 扩展端只传模式、视频信息（标题）和到当前播放位置为止的字幕；提示词里只放标题和最近的 maxTranscriptRunes 个字符的字幕（见 videoKnowledge）
 	mode, _ := start["mode"].(string)
+	// 视频标题和字幕在 handleWS 里已经截到合计不超过 maxIncomingContextRunes 个字符，这里不用再处理
 	videoContext, _ := start["videoContext"].(string)
-	if runes := []rune(videoContext); len(runes) > maxVideoContextRunes {
-		videoContext = string(runes[:maxVideoContextRunes])
-	}
 	instructions := talkInstructions(mode, videoContext, videoKnowledge)
 	// 用 server_vad 按静音时长判定用户说完，取值 [200, 6000]。实测原来的 smart_turn_v2 约 0.4 秒的停顿就会抢话。
 	// 注意该模型不支持 semantic_vad；客户端需持续发送音频帧（含静音），VAD 才能判定说话结束。
@@ -396,13 +392,13 @@ func relayBrowser(s *session, c config) {
 			return
 		case "session.ping":
 			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.pong", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID}))
-		case "response.cancel", "response.create", "conversation.item.create", "input_audio_buffer.commit", "input_audio_buffer.clear":
-			if err := s.sendQwen(payload); err != nil {
-				return
-			}
 		case "client.log":
 			log.Printf("[REALTIME_TALK_CLIENT] session=%s %s", s.realtimeSessionID[:8], event["message"])
 		default:
+			// 扩展端只发送 session.start / session.stop / session.ping / client.log 和音频帧，其他消息一律不转发。
+			// 旧版本从这里转发 response.create、response.cancel、conversation.item.create、input_audio_buffer.commit、
+			// input_audio_buffer.clear，扩展端从未使用；其中 conversation.item.create 可以携带任意长度的文本，
+			// 会绕过视频标题和字幕的长度限制，所以已去掉。打断 AI 说话靠 server_vad 由 Qwen 自动完成，不需要 response.cancel。
 			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "error", "error": map[string]string{"code": "unsupported_event", "message": "unsupported client event: " + typ}}))
 		}
 	}
@@ -430,6 +426,17 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 		_ = browser.Close()
 		return
 	}
+	// 扩展端发来的上下文（视频标题 + 字幕）合计超过 maxIncomingContextRunes 个字符时截断，不拒绝，也不改小读取上限：
+	// 整条消息的大小由连接的读取上限（maxMessage）限制；读取上限调小的话，较大的音频帧也会被挡住。
+	// 标题和字幕一起算，超长的内容就没法改放到标题里绕过
+	videoContext, _ := start["videoContext"].(string)
+	transcript, _ := start["videoTranscript"].(string)
+	clippedTitle, clippedTranscript := clipIncomingContext(videoContext, transcript)
+	if clippedTitle != videoContext || clippedTranscript != transcript {
+		log.Printf("[REALTIME_TALK_SESSION] CONTEXT_CLIPPED videoContextRunes=%d transcriptRunes=%d keptVideoContextRunes=%d keptTranscriptRunes=%d limit=%d", len([]rune(videoContext)), len([]rune(transcript)), len([]rune(clippedTitle)), len([]rune(clippedTranscript)), maxIncomingContextRunes)
+	}
+	// 后面的日志、提示词和字幕块都用截断后的值
+	start["videoContext"], start["videoTranscript"] = clippedTitle, clippedTranscript
 	if c.apiKey == "" {
 		sendError(browser, "DASHSCOPE_API_KEY is not configured", "server_config")
 		_ = browser.Close()
@@ -443,17 +450,16 @@ func handleWS(c config, reg *registry, w http.ResponseWriter, r *http.Request) {
 	}
 	id := newRealtimeSessionID()
 	mode, _ := start["mode"].(string)
-	transcript, _ := start["videoTranscript"].(string)
-	videoContext, _ := start["videoContext"].(string)
 	log.Printf("[REALTIME_TALK_SESSION] START realtimeSessionID=%s mode=%s transcriptRunes=%d videoContextRunes=%d", id, mode, len([]rune(transcript)), len([]rune(videoContext)))
-	// 上下文对话带字幕时，会话开始前定下提示词里放字幕原文还是视频概要（只在此时处理一次）；和连接 Qwen 并行，总结总共最多等 briefTimeout
+	// 上下文对话带字幕时，会话开始前定下提示词里放哪些视频内容（只在此时处理一次）。
+	// 以前字幕较长时要在这里等视频概要生成，所以和连接 Qwen 并行；现在只取最近的字幕、不用等待，写法保持不变，方便以后恢复概要
 	knowledgeDone := make(chan string, 1)
 	if mode != "chat" && strings.TrimSpace(transcript) != "" {
-		// 字幕较长时要先等视频总结生成，对话才会开始；提前告诉浏览器，界面可以显示“等待中”
-		if len([]rune(strings.TrimSpace(transcript))) > maxDirectTranscriptRunes {
-			_ = browser.WriteJSON(map[string]any{"type": "session.context.pending"})
-			log.Printf("[REALTIME_TALK_CONTEXT] realtimeSessionID=%s sent session.context.pending (waiting for the brief)", id)
-		}
+		// 视频概要（brief）暂时停用，所以不再提前通知浏览器“等待中”。要恢复概要时打开下面这段：
+		// if len([]rune(strings.TrimSpace(transcript))) > maxTranscriptRunes {
+		// 	_ = browser.WriteJSON(map[string]any{"type": "session.context.pending"})
+		// 	log.Printf("[REALTIME_TALK_CONTEXT] realtimeSessionID=%s sent session.context.pending (waiting for the brief)", id)
+		// }
 		go func() { knowledgeDone <- videoKnowledge(id, transcript) }()
 	} else {
 		knowledgeDone <- ""

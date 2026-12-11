@@ -1,5 +1,7 @@
-# 只送构建必需物进上下文：Dockerfile + linux 二进制
+# 只送构建必需物进上下文：Dockerfile + Go 源码和依赖清单（程序在镜像内编译，见 docker/Dockerfile）
 *
 !docker/
 !docker/Dockerfile
-!docker/realtime-talk-golang-linux
+!go.mod
+!go.sum
+!*.go
