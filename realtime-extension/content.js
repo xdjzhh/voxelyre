@@ -1419,6 +1419,10 @@ function injectOverlay() {
       </div>
     </div>
     <div class="rt-list"></div>
+    <div class="rt-font-size" title="调整字幕字号">
+      <button class="rt-font-decrease" type="button" title="减小字号" aria-label="减小字号">−</button>
+      <button class="rt-font-increase" type="button" title="增大字号" aria-label="增大字号">+</button>
+    </div>
   `;
   document.body.appendChild(panel);
   talkButton = panel.querySelector(".rt-talk-button");
@@ -1468,6 +1472,30 @@ function injectOverlay() {
     panel.style.setProperty("--rt-opacity", String(value / 100));
     chrome.storage.local.set({ overlayOpacity: value }).catch(() => {});
   });
+  // 字幕字号：鼠标悬停在字幕窗上时，字幕窗右下角出现 − / + 按钮；字号保存在本地，新打开的页面沿用
+  const fontSizeMin = 10, fontSizeMax = 28, fontSizeDefault = 13;
+  let fontSize = fontSizeDefault;
+  const fontDecrease = panel.querySelector(".rt-font-decrease");
+  const fontIncrease = panel.querySelector(".rt-font-increase");
+  const applyFontSize = () => {
+    panel.style.setProperty("--rt-font-size", `${fontSize}px`);
+    // 到达上下限时按钮置灰，提示不能再调
+    fontDecrease.disabled = fontSize <= fontSizeMin;
+    fontIncrease.disabled = fontSize >= fontSizeMax;
+  };
+  chrome.storage.local.get("overlayFontSize").then(({ overlayFontSize }) => {
+    const saved = Number(overlayFontSize);
+    if (!Number.isFinite(saved)) return;
+    fontSize = Math.min(fontSizeMax, Math.max(fontSizeMin, Math.round(saved)));
+    applyFontSize();
+  }).catch(() => {});
+  const stepFontSize = (delta) => {
+    fontSize = Math.min(fontSizeMax, Math.max(fontSizeMin, fontSize + delta));
+    applyFontSize();
+    chrome.storage.local.set({ overlayFontSize: fontSize }).catch(() => {});
+  };
+  fontDecrease.addEventListener("click", () => stepFontSize(-1));
+  fontIncrease.addEventListener("click", () => stepFontSize(1));
   const minimize = panel.querySelector(".rt-minimize");
   minimize.addEventListener("click", () => {
     panel.classList.toggle("collapsed");
