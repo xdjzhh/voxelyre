@@ -1,0 +1,102 @@
+:root {
+  font-family: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  color: #151515;
+  background: #f3f8ff;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; min-width: 320px; min-height: 100vh; }
+
+button, input { font: inherit; }
+button { cursor: pointer; }
+
+.page-shell {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  padding: 38px 20px 24px;
+  background:
+    radial-gradient(circle at 8% 12%, rgba(190, 222, 255, .58), transparent 27%),
+    radial-gradient(circle at 94% 77%, rgba(202, 228, 255, .52), transparent 31%),
+    linear-gradient(135deg, #f6fbff 0%, #eef6ff 48%, #f6f9ff 100%);
+}
+
+.auth-card {
+  width: min(100%, 414px);
+  background: rgba(255, 255, 255, .98);
+  border-radius: 17px;
+  padding: 47px 48px 30px;
+  border: 1px solid rgba(255, 255, 255, .78);
+  box-shadow: 0 18px 40px rgba(92, 132, 175, .13), 0 2px 10px rgba(92, 132, 175, .07);
+}
+
+.auth-header { display: flex; align-items: center; justify-content: center; gap: 10px; margin-bottom: 37px; }
+.auth-header h1 { margin: 0; font-size: 23px; line-height: 1.2; font-weight: 700; letter-spacing: -.55px; }
+
+.brand-mark { position: relative; width: 40px; height: 40px; border-radius: 8px; background: linear-gradient(145deg, #72b9f5, #6e8ee5); color: #fff; flex: 0 0 auto; overflow: hidden; box-shadow: 0 6px 14px rgba(103, 154, 220, .24); }
+.brand-star { position: absolute; left: 7px; top: 2px; font-size: 18px; line-height: 1; transform: rotate(-13deg); }
+.brand-a { position: absolute; right: 5px; bottom: 2px; font-size: 20px; line-height: 1; font-weight: 800; }
+
+.auth-form { display: flex; flex-direction: column; }
+.field-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0, 0, 0, 0); }
+.input-wrap { position: relative; margin-bottom: 12px; }
+.input-wrap input, .captcha-row { width: 100%; height: 39px; border: 1px solid #e1e0e4; border-radius: 8px; background: #fff; color: #25212a; outline: none; transition: border-color .18s, box-shadow .18s; }
+.input-wrap input { padding: 0 41px 0 13px; font-size: 14px; }
+.input-wrap input::placeholder, .captcha-row input::placeholder { color: #acabb8; }
+.input-wrap input:focus, .captcha-row:focus-within { border-color: #78aee8; box-shadow: 0 0 0 3px rgba(110, 166, 232, .15); }
+.icon-button { position: absolute; right: 8px; top: 50%; display: grid; place-items: center; width: 26px; height: 26px; border: 0; border-radius: 50%; background: transparent; color: #9a9aa1; transform: translateY(-50%); }
+.icon-button:hover { background: #edf6ff; color: #5c94d5; }
+.eye-icon { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.eye-slash { stroke-width: 1.35; }
+
+.captcha-row { position: relative; display: flex; align-items: center; overflow: hidden; margin: -1px 0 30px; padding: 0 24px; color: #4f4a55; font-size: 13px; text-align: left; cursor: pointer; }
+.captcha-row.is-sent { color: #5189c9; }
+.captcha-accent { position: absolute; inset: 0 auto 0 0; width: 5px; background: linear-gradient(180deg, #83c4fa, #6b8ee7); }
+.captcha-row:hover { border-color: #9cc5ed; }
+
+.submit-button { height: 40px; border: 0; border-radius: 8px; background: linear-gradient(105deg, #9ac9f2, #83a6eb); color: #fff; font-size: 15px; box-shadow: 0 7px 16px rgba(113, 157, 222, .18); transition: background .18s, transform .18s, box-shadow .18s; }
+.submit-button:hover:not(:disabled) { background: linear-gradient(105deg, #8bbff0, #7799e3); transform: translateY(-1px); box-shadow: 0 9px 20px rgba(113, 157, 222, .25); }
+.submit-button:disabled { cursor: wait; opacity: .76; }
+.form-message { min-height: 20px; margin: 10px 0 -2px; text-align: center; color: #4f86c4; font-size: 12px; }
+
+.forgot { display: block; margin: 28px auto 0; }
+.text-action { padding: 0; border: 0; background: transparent; color: #4f7fd7; font-size: 14px; }
+.text-action:hover { color: #5d9de2; text-decoration: underline; text-underline-offset: 3px; }
+.switch-line { display: flex; justify-content: center; align-items: center; gap: 4px; margin-top: 14px; color: #98929c; font-size: 14px; }
+.switch-line--bottom { margin-top: 17px; }
+
+.divider { display: flex; align-items: center; gap: 10px; margin: 20px 0 16px; color: #b6b0b8; font-size: 13px; }
+.divider::before, .divider::after { content: ''; height: 1px; flex: 1; background: #ece9ed; }
+
+.social-list { display: grid; gap: 8px; }
+.social-button { position: relative; display: flex; align-items: center; justify-content: center; height: 42px; border: 1px solid #e1e0e4; border-radius: 8px; background: #fff; color: #26232a; font-size: 14px; transition: border-color .18s, background .18s, transform .18s; }
+.social-button:hover { border-color: #a9cbed; background: #fafdff; transform: translateY(-1px); }
+.social-button > span { position: absolute; left: calc(50% - 93px); display: inline-grid; place-items: center; width: 22px; height: 22px; }
+.social-g { font-weight: 800; font-size: 20px; font-family: Arial, sans-serif; background: conic-gradient(from -45deg, #4285f4 0 25%, #34a853 0 50%, #fbbc05 0 73%, #ea4335 0); -webkit-background-clip: text; background-clip: text; color: transparent; }
+.social-apple { color: #171717; font-size: 0; }
+.social-apple::before { content: ''; font-family: Arial, sans-serif; font-size: 24px; }
+.social-wechat { border-radius: 50%; background: #52c644; }
+.social-wechat i { position: absolute; display: block; width: 8px; height: 6px; border-radius: 50%; background: #fff; }
+.social-wechat i:first-child { left: 4px; top: 6px; }.social-wechat i:last-child { right: 3px; bottom: 5px; }
+.social-facebook { background: #4d5da8; color: #fff; font-family: Arial, sans-serif; font-size: 21px; font-weight: 700; }
+
+.legal-copy { margin: 27px 0 0; text-align: center; color: #ada7b0; font-size: 12px; }
+.legal-copy a { color: #4f7fd7; text-decoration: none; }
+.legal-copy a:hover { text-decoration: underline; }
+.page-note { margin: 16px 0 0; color: #9eafc4; font-size: 11px; letter-spacing: .2px; }
+
+@media (max-width: 520px) {
+  .page-shell { padding: 18px 12px; align-items: stretch; }
+  .auth-card { margin: auto; padding: 35px 24px 26px; }
+  .auth-header { margin-bottom: 30px; }
+  .auth-header h1 { font-size: 21px; }
+  .page-note { text-align: center; }
+}

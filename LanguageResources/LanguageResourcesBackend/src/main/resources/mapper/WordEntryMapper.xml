@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.zhh.languageresourcesbackend.dict.mapper.WordEntryMapper">
+
+    <select id="findByWord" resultType="com.zhh.languageresourcesbackend.dict.domain.WordEntry">
+        SELECT id, word, phonetic, definition, translation, pos,
+               collins, oxford, tag, bnc, frq, exchange
+        FROM dictionary_entry
+        WHERE word_normalized = LOWER(#{word})
+        LIMIT 1
+    </select>
+
+    <select id="findByWordIgnoreCase" resultType="com.zhh.languageresourcesbackend.dict.domain.WordEntry">
+        SELECT id, word, phonetic, definition, translation, pos,
+               collins, oxford, tag, bnc, frq, exchange
+        FROM dictionary_entry
+        WHERE word_normalized = LOWER(#{word})
+        ORDER BY id
+        LIMIT 1
+    </select>
+
+    <!-- 暂不可用：依赖旧表 "ECDICT-EN-CN"。本轮不迁移中文反查。 -->
+    <select id="searchByTranslation" resultType="com.zhh.languageresourcesbackend.dict.domain.WordEntry">
+        SELECT *
+        FROM "ECDICT-EN-CN"
+        WHERE translation LIKE ('%' || #{kw} || '%')
+          AND COALESCE(translation, '') &lt;&gt; ''
+        ORDER BY COALESCE(NULLIF(frq, 0), 999999999) ASC,
+                 collins DESC NULLS LAST,
+                 length(word) ASC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 暂不可用：依赖旧表的 sw 列。本轮不迁移前缀搜索。 -->
+    <select id="searchByPrefix" resultType="com.zhh.languageresourcesbackend.dict.domain.WordEntry">
+        SELECT *
+        FROM "ECDICT-EN-CN"
+        WHERE sw LIKE (#{kw} || '%')
+        ORDER BY COALESCE(NULLIF(frq, 0), 999999999) ASC,
+                 length(word) ASC
+        LIMIT #{limit}
+    </select>
+
+</mapper>

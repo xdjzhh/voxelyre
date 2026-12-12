@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>ECDICT 词典查询测试</title>
+    <style>
+        :root {
+            color-scheme: light;
+            --bg: #f4f7fb;
+            --card: #ffffff;
+            --text: #182230;
+            --muted: #667085;
+            --primary: #2563eb;
+            --primary-dark: #1d4ed8;
+            --border: #d9e2ec;
+            --success: #087443;
+            --error: #b42318;
+        }
+
+        * {
+            box-sizing: border-box;
+        }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: linear-gradient(135deg, #eef4ff 0%, var(--bg) 48%, #eefbf7 100%);
+            color: var(--text);
+            font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
+        }
+
+        .page {
+            width: min(760px, calc(100% - 32px));
+            margin: 0 auto;
+            padding: 56px 0 72px;
+        }
+
+        .eyebrow {
+            margin: 0 0 10px;
+            color: var(--primary);
+            font-size: 13px;
+            font-weight: 700;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+        }
+
+        h1 {
+            margin: 0;
+            font-size: clamp(28px, 5vw, 42px);
+            line-height: 1.15;
+        }
+
+        .intro {
+            margin: 14px 0 28px;
+            color: var(--muted);
+            line-height: 1.7;
+        }
+
+        .search-panel,
+        .result-card,
+        .status-card {
+            border: 1px solid var(--border);
+            border-radius: 18px;
+            background: rgba(255, 255, 255, .9);
+            box-shadow: 0 16px 40px rgba(23, 42, 70, .08);
+        }
+
+        .search-panel {
+            display: flex;
+            gap: 12px;
+            padding: 16px;
+        }
+
+        .search-panel input {
+            min-width: 0;
+            flex: 1;
+            border: 1px solid var(--border);
+            border-radius: 12px;
+            padding: 13px 15px;
+            color: var(--text);
+            font: inherit;
+            outline: none;
+        }
+
+        .search-panel input:focus {
+            border-color: var(--primary);
+            box-shadow: 0 0 0 3px rgba(37, 99, 235, .15);
+        }
+
+        .sr-only {
+            position: absolute;
+            width: 1px;
+            height: 1px;
+            padding: 0;
+            margin: -1px;
+            overflow: hidden;
+            clip: rect(0, 0, 0, 0);
+            white-space: nowrap;
+            border: 0;
+        }
+
+        button {
+            border: 0;
+            border-radius: 12px;
+            padding: 0 22px;
+            background: var(--primary);
+            color: #fff;
+            cursor: pointer;
+            font: inherit;
+            font-weight: 700;
+            white-space: nowrap;
+        }
+
+        button:hover {
+            background: var(--primary-dark);
+        }
+
+        button:disabled {
+            cursor: wait;
+            opacity: .65;
+        }
+
+        #result {
+            margin-top: 22px;
+        }
+
+        .status-card {
+            padding: 22px 24px;
+            color: var(--muted);
+        }
+
+        .status-card.error {
+            color: var(--error);
+        }
+
+        .result-card {
+            padding: 26px;
+        }
+
+        .word-heading {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: baseline;
+            gap: 12px;
+            margin-bottom: 22px;
+        }
+
+        .word-heading h2 {
+            margin: 0;
+            font-size: 32px;
+        }
+
+        .phonetic {
+            color: var(--primary);
+            font-family: Georgia, serif;
+            font-size: 18px;
+        }
+
+        .details {
+            display: grid;
+            gap: 14px;
+            margin: 0;
+        }
+
+        .detail-row {
+            display: grid;
+            grid-template-columns: 130px 1fr;
+            gap: 16px;
+            padding-bottom: 14px;
+            border-bottom: 1px solid #edf1f5;
+        }
+
+        .detail-row:last-child {
+            padding-bottom: 0;
+            border-bottom: 0;
+        }
+
+        .detail-label {
+            color: var(--muted);
+            font-size: 14px;
+            font-weight: 700;
+        }
+
+        .detail-value {
+            margin: 0;
+            line-height: 1.7;
+            white-space: pre-line;
+            word-break: break-word;
+        }
+
+        @media (max-width: 560px) {
+            .page {
+                padding-top: 32px;
+            }
+
+            .search-panel {
+                flex-direction: column;
+            }
+
+            button {
+                min-height: 46px;
+            }
+
+            .detail-row {
+                grid-template-columns: 1fr;
+                gap: 4px;
+            }
+        }
+    </style>
+</head>
+<body>
+<main class="page">
+    <p class="eyebrow">Local API check</p>
+    <h1>ECDICT 词典查询测试</h1>
+    <p class="intro">通过现有 <code>/api/dictionary/{word}</code> 接口查询 PostgreSQL 中的 ECDICT 词条。</p>
+
+    <form id="search-form" class="search-panel" autocomplete="off">
+        <label class="sr-only" for="word-input">英文单词</label>
+        <input id="word-input" name="word" type="text" placeholder="输入英文单词，例如 hello" autofocus>
+        <button id="search-button" type="submit">查询</button>
+    </form>
+
+    <section id="result" aria-live="polite">
+        <div class="status-card">输入单词后点击查询，或直接按 Enter。</div>
+    </section>
+</main>
+
+<script>
+    const form = document.getElementById('search-form');
+    const input = document.getElementById('word-input');
+    const button = document.getElementById('search-button');
+    const result = document.getElementById('result');
+
+    function showStatus(message, isError) {
+        result.replaceChildren();
+        const card = document.createElement('div');
+        card.className = isError ? 'status-card error' : 'status-card';
+        card.textContent = message;
+        result.appendChild(card);
+    }
+
+    function toLines(value) {
+        if (Array.isArray(value)) {
+            return value
+                .filter(item => item !== null && item !== undefined && String(item).trim() !== '')
+                .map(item => String(item).trim())
+                .join('\n');
+        }
+        if (value === null || value === undefined || String(value).trim() === '') {
+            return '';
+        }
+        return String(value).trim();
+    }
+
+    function addDetail(container, label, value) {
+        const text = toLines(value);
+        if (!text) {
+            return;
+        }
+
+        const row = document.createElement('div');
+        row.className = 'detail-row';
+
+        const labelElement = document.createElement('div');
+        labelElement.className = 'detail-label';
+        labelElement.textContent = label;
+
+        const valueElement = document.createElement('p');
+        valueElement.className = 'detail-value';
+        valueElement.textContent = text;
+
+        row.append(labelElement, valueElement);
+        container.appendChild(row);
+    }
+
+    function renderEntry(entry) {
+        result.replaceChildren();
+
+        const card = document.createElement('article');
+        card.className = 'result-card';
+
+        const heading = document.createElement('div');
+        heading.className = 'word-heading';
+
+        const word = document.createElement('h2');
+        word.textContent = toLines(entry.word) || '-';
+        heading.appendChild(word);
+
+        const phonetic = toLines(entry.phonetic);
+        if (phonetic) {
+            const phoneticElement = document.createElement('span');
+            phoneticElement.className = 'phonetic';
+            phoneticElement.textContent = `/${phonetic}/`;
+            heading.appendChild(phoneticElement);
+        }
+
+        const details = document.createElement('div');
+        details.className = 'details';
+        addDetail(details, 'translation', entry.translation);
+        addDetail(details, 'definition', entry.definition);
+        addDetail(details, 'pos', entry.pos);
+        addDetail(details, 'exchanges', entry.exchanges);
+
+        card.append(heading, details);
+        result.appendChild(card);
+    }
+
+    async function searchWord() {
+        const word = input.value.trim();
+        if (!word) {
+            showStatus('请输入要查询的英文单词。', true);
+            input.focus();
+            return;
+        }
+
+        button.disabled = true;
+        showStatus('查询中……');
+
+        try {
+            const response = await fetch(`/api/dictionary/${encodeURIComponent(word)}`);
+            const payload = await response.json();
+
+            if (payload.code === 404 || !payload.data) {
+                showStatus('未找到该词条', true);
+                return;
+            }
+
+            if (!response.ok || payload.code !== 200) {
+                throw new Error(payload.message || `请求失败（HTTP ${response.status}）`);
+            }
+
+            renderEntry(payload.data);
+        } catch (error) {
+            showStatus(`查询失败：${error.message}`, true);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    form.addEventListener('submit', event => {
+        event.preventDefault();
+        searchWord();
+    });
+</script>
+</body>
+</html>
