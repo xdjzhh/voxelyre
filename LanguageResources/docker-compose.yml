@@ -55,9 +55,15 @@ services:
       - "5432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
-      interval: 10s
+      # Steady-state checks are spaced out on purpose: each check is a docker exec,
+      # and a kernel defect on Ubuntu 24.04's 6.8 kernel can hard-freeze the host
+      # when those are this frequent. During start_period the checks are close
+      # together so startup is not slowed down.
+      interval: 150s
       timeout: 5s
       retries: 10
+      start_period: 60s
+      start_interval: 5s
 
     # PostgreSQL is intentionally not published to the host. For local tools,
     # temporarily add: 127.0.0.1:${POSTGRES_HOST_PORT:-5432}:5432
