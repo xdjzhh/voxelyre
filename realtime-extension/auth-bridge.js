@@ -6,6 +6,7 @@
 //   const current = await window.voxelyreAuth.send("VOX_AUTH_GET_USER");          // 扩展当前登录的用户，同一用户就不必再推送
 //   const { challenge } = await window.voxelyreAuth.send("VOX_AUTH_GET_CHALLENGE");
 //   await window.voxelyreAuth.send("VOX_AUTH_SUBMIT_CODE", { challenge, code });
+//   await window.voxelyreAuth.send("VOX_AUTH_OPEN_OPTIONS");                         // 刚登录/注册时：让扩展打开设置页“个人中心”并关掉本页
 //   await window.voxelyreAuth.send("VOX_AUTH_LOGOUT");                             // 页面退出时同步清掉扩展的登录态
 (function () {
   "use strict";

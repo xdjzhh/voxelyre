@@ -132,17 +132,27 @@
 
   let pushAuthCodePromise = null;
 
-  async function pushAuthCodeToExtension() {
+  // openOptions：刚登录/注册成功时为 true——同步完成后让扩展打开设置页的“个人中心”，本页随后由扩展关掉；
+  // 只是带着登录态打开页面（restoreSession）时不传，页面留在原地。
+  async function pushAuthCodeToExtension({ openOptions = false } = {}) {
     if (pushAuthCodePromise) return pushAuthCodePromise;
     pushAuthCodePromise = (async () => {
       const state = readAuth();
       if (!state?.token) return false;
       const bridge = await whenBridgeReady();
       if (!bridge) return false;
+      const openSettings = async () => {
+        if (!openOptions) return;
+        // 设置页没打开也不影响登录态已同步的事实
+        await bridge.send("VOX_AUTH_OPEN_OPTIONS").catch(() => null);
+      };
       try {
         const current = await bridge.send("VOX_AUTH_GET_USER");
         const sameUser = current?.loggedIn && state.user?.id != null && current.user?.id === state.user.id;
-        if (sameUser) return true;
+        if (sameUser) {
+          await openSettings();
+          return true;
+        }
         const { challenge } = await bridge.send("VOX_AUTH_GET_CHALLENGE");
         let res = await api("/api/auth/pkce/authorize", { method: "POST", body: { challenge } });
         if (res.status === 401 && (await refreshOnce()).status === 200) {
@@ -150,6 +160,7 @@
         }
         if (res.status !== 200 || !res.data?.code) return false;
         await bridge.send("VOX_AUTH_SUBMIT_CODE", { challenge, code: res.data.code });
+        await openSettings();
         return true;
       } catch (error) {
         console.warn("向扩展推送授权码失败", error);
@@ -196,9 +207,12 @@
     return rows.join("");
   }
 
-  function showProfile(card, user) {
+  function showProfile(card, user, { justLoggedIn = false } = {}) {
     const tierText = user.tier === "vip" ? "VIP 会员" : "免费用户";
     const initial = (user.displayName || user.email || "?").trim().charAt(0).toUpperCase();
+    const syncHint = justLoggedIn
+      ? "登录成功，正在打开扩展设置…"
+      : "登录成功，可以关闭此页面返回插件继续使用。";
     card.innerHTML = `
       <div class="brand">
         <span class="brand-logo"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="9" width="3" height="6" rx="1.5"/><rect x="8" y="5" width="3" height="14" rx="1.5"/><rect x="13" y="7" width="3" height="10" rx="1.5"/><rect x="18" y="10" width="3" height="4" rx="1.5"/></svg></span>
@@ -209,7 +223,7 @@
         <div class="name">${escapeHTML(user.displayName || user.email)}</div>
         <span class="tier ${user.tier === "vip" ? "tier-vip" : "tier-free"}">${tierText}</span>
         <div class="quota-list">${quotaRows(user)}</div>
-        <p class="hint" id="ext-sync-hint" style="text-align:center">登录成功，可以关闭此页面返回插件继续使用。</p>
+        <p class="hint" id="ext-sync-hint" style="text-align:center">${syncHint}</p>
         <button class="btn btn-ghost" id="logout" type="button">退出登录</button>
       </div>`;
     const logout = $("#logout");
@@ -226,7 +240,7 @@
       });
     }
     // 已登录（刚登录 / 刷新令牌 / 打开页面时就已登录）：把一次性授权码推送给扩展（同一用户时扩展会直接跳过）；推不过去就在页面上明说，不要静默
-    void pushAuthCodeToExtension().then((ok) => {
+    void pushAuthCodeToExtension({ openOptions: justLoggedIn }).then((ok) => {
       const hint = $("#ext-sync-hint");
       if (!ok && hint) hint.textContent = "已登录，但未同步到扩展：若刚安装或更新过扩展，请刷新本页；未安装请安装后刷新。";
     });
@@ -312,7 +326,7 @@
       }
       hideAlert();
       saveAuth(res.data);
-      showProfile(card, res.data.user);
+      showProfile(card, res.data.user, { justLoggedIn: true });
     });
     $("#forgot")?.addEventListener("click", (event) => {
       event.preventDefault();
@@ -348,7 +362,7 @@
       }
       hideAlert();
       saveAuth(res.data);
-      showProfile(card, res.data.user);
+      showProfile(card, res.data.user, { justLoggedIn: true });
     });
   }
 

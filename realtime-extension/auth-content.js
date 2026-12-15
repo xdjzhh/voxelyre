@@ -2,7 +2,7 @@
 // auth-bridge.js 由 manifest 以 MAIN world 的 content script 直接注入页面主世界（不走 <script src>，登录页的 CSP script-src 'self' 管不到它），
 // 本脚本在隔离世界里负责 页面 ↔ service worker 之间转发账号消息。
 //
-// 页面 → 扩展：VOX_AUTH_GET_USER / VOX_AUTH_GET_CHALLENGE / VOX_AUTH_SUBMIT_CODE / VOX_AUTH_LOGOUT（原样转发给 service worker，响应原路返回）
+// 页面 → 扩展：VOX_AUTH_GET_USER / VOX_AUTH_GET_CHALLENGE / VOX_AUTH_SUBMIT_CODE / VOX_AUTH_OPEN_OPTIONS / VOX_AUTH_LOGOUT（原样转发给 service worker，响应原路返回）
 // 扩展 → 页面：没有。推送时机完全由页面决定（登录后 / 带着登录态加载时），扩展不向页面索要授权码。
 (function () {
   "use strict";

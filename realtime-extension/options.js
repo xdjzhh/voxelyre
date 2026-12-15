@@ -427,6 +427,105 @@ async function removeFavorite(item) {
 
 $("reviewSearch").addEventListener("input", renderReview);
 
+// ---------- 个人中心：账号数据来自 background.js 保存的登录态（key 与 background.js 一致） ----------
+const AUTH_STORAGE_KEY = "realtimeAuthState";
+
+function formatSeconds(seconds) {
+  if (seconds >= 3600) return `${(seconds / 3600).toFixed(1)} 小时`;
+  return `${Math.round(seconds / 60)} 分钟`;
+}
+
+// 与登录页同一套额度文案：场景解析按“次”，AI 实时对话按秒折算
+function renderQuotas(container, quotas) {
+  container.replaceChildren();
+  const items = [
+    ["explain", "场景解析", (value) => `${Number(value) || 0} 次`],
+    ["talk", "AI 实时对话", (value) => formatSeconds(Number(value) || 0)],
+  ];
+  let shown = 0;
+  for (const [key, name, format] of items) {
+    const quota = quotas?.[key];
+    if (!quota || typeof quota !== "object") continue;
+    shown += 1;
+    const used = Number(quota.used) || 0;
+    const limit = Number(quota.limit) || 0;
+    const item = document.createElement("div");
+    item.className = "quota-item";
+    const head = document.createElement("div");
+    head.className = "quota-item-head";
+    const left = document.createElement("span");
+    left.className = "quota-name";
+    left.textContent = `${quota.period === "month" ? "本月" : "今日"}${name}`;
+    const right = document.createElement("span");
+    right.className = "quota-usage";
+    right.textContent = `已使用: ${format(used)} / ${format(limit)}`;
+    head.append(left, right);
+    const bar = document.createElement("div");
+    bar.className = "quota-bar";
+    const fill = document.createElement("i");
+    fill.style.width = `${limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0}%`;
+    if (limit > 0 && used >= limit) bar.classList.add("is-full");
+    bar.appendChild(fill);
+    item.append(head, bar);
+    container.appendChild(item);
+  }
+  return shown;
+}
+
+function renderAccount(state) {
+  const user = state?.loggedIn ? state.user : null;
+  $("accountSignedIn").hidden = !user;
+  $("accountSignedOut").hidden = Boolean(user);
+  if (!user) return;
+  const name = user.displayName || user.email || user.username || "用户";
+  const vip = user.tier === "vip";
+  $("accountName").textContent = name;
+  $("accountEmail").textContent = user.email || "";
+  $("accountAvatar").textContent = name.trim().charAt(0).toUpperCase();
+  const tier = $("accountTier");
+  tier.textContent = vip ? "VIP 会员" : "免费用户";
+  tier.className = vip ? "tier-vip" : "tier-free";
+  $("accountVipExpiry").textContent = vip && user.vipExpiresAt ? `有效期至 ${String(user.vipExpiresAt).slice(0, 10)}` : "";
+  // 额度字段还没同步到本地时给出提示（“立即同步”会向服务端拉一次）
+  $("quotaHint").textContent = renderQuotas($("quotaList"), user.quotas) ? "" : "额度信息尚未同步，点下方“立即同步”获取。";
+  $("accountManageEmail").textContent = user.email || "—";
+}
+
+async function refreshAccount() {
+  let state = await chrome.runtime.sendMessage({ type: "GET_AUTH_STATE" }).catch(() => null);
+  // 旧版本存下的登录态可能没有额度字段：登录着就向服务端拉一次补齐
+  if (state?.loggedIn && !state.user?.quotas) {
+    state = await chrome.runtime.sendMessage({ type: "AUTH_REFRESH" }).catch(() => null) || state;
+  }
+  renderAccount(state);
+}
+
+$("accountLogin").addEventListener("click", async () => {
+  const res = await chrome.runtime.sendMessage({ type: "AUTH_OPEN_LOGIN" }).catch(() => null);
+  showStatus("accountStatus", res?.ok ? "已打开登录页，登录成功后会自动回到这里。" : `打开登录页失败：${res?.error || "后台无响应"}`, Boolean(res?.ok));
+});
+
+$("accountOpenWeb").addEventListener("click", () => {
+  chrome.runtime.sendMessage({ type: "AUTH_OPEN_LOGIN" }).catch(() => {});
+});
+
+$("accountSync").addEventListener("click", async () => {
+  showStatus("accountStatus", "同步中…");
+  const state = await chrome.runtime.sendMessage({ type: "AUTH_REFRESH" }).catch(() => null);
+  if (state?.ok === false) showStatus("accountStatus", `同步失败：${state.error || "后台无响应"}`, false);
+  else showStatus("accountStatus", "已同步");
+  renderAccount(state);
+});
+
+$("accountLogout").addEventListener("click", async () => {
+  const button = $("accountLogout");
+  button.disabled = true;
+  const res = await chrome.runtime.sendMessage({ type: "AUTH_LOGOUT" }).catch(() => null);
+  button.disabled = false;
+  showStatus("accountStatus", res?.ok ? "已退出登录" : `退出失败：${res?.error || "后台无响应"}`, Boolean(res?.ok));
+  await refreshAccount();
+});
+
 // ---------- 初始化与联动 ----------
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[fileSync.FAVORITES_KEY]) {
@@ -436,9 +535,16 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes[CUSTOM_SITES_KEY]) {
     refreshSites();
   }
+  // 登录态变化（网页登录同步过来 / 退出 / 后台核对后更新额度）时刷新个人中心
+  if (area === "local" && changes[AUTH_STORAGE_KEY]) {
+    refreshAccount();
+  }
 });
+// 后台把已打开的设置页切到别的卡片时只改 hash（不重载），这里跟着切
+window.addEventListener("hashchange", () => showPanel(location.hash.slice(1)));
 
 showPanel(location.hash.slice(1));
+refreshAccount();
 refreshFavoritesFile();
 refreshFavoritesCount();
 refreshReview();

@@ -20,8 +20,10 @@
   <div class="layout">
     <!-- 左侧导航：每一项对应右侧的一张卡片，点击只切换卡片，不跳转页面 -->
     <nav class="side-nav" aria-label="设置导航">
+      <p class="nav-group">账户</p>
+      <a class="nav-item is-active" href="#section-account">个人中心</a>
       <p class="nav-group">设置</p>
-      <a class="nav-item is-active" href="#section-asr">字幕识别</a>
+      <a class="nav-item" href="#section-asr">字幕识别</a>
       <a class="nav-item" href="#section-favorites">收藏</a>
       <a class="nav-item" href="#section-review">收藏回顾</a>
       <a class="nav-item" href="#section-sites">生效网站</a>
@@ -30,7 +32,71 @@
     </nav>
 
     <main class="content">
-      <section id="section-asr" class="panel">
+      <!-- 个人中心：账号数据来自 background.js 保存的登录态（网页登录后经 PKCE 同步过来），设置页只负责显示 -->
+      <section id="section-account" class="panel">
+        <h1>个人中心</h1>
+        <!-- 未登录：引导去登录页，登录成功后登录页会把登录态同步给扩展并自动回到这里 -->
+        <div id="accountSignedOut" class="account-signed-out" hidden>
+          <img class="account-signed-out-logo" src="icons/voxelyre-128.png" alt="">
+          <p>登录后显示账户信息与当前额度，并可以使用需要登录的功能。</p>
+          <button id="accountLogin" class="primary-button" type="button">去登录</button>
+        </div>
+        <!-- 已登录：标题在卡片外、内容在卡片内，三块依次是 账户信息 / 当前额度 / 账户管理 -->
+        <div id="accountSignedIn" hidden>
+          <div class="account-section">
+            <h2 class="account-title">账户信息</h2>
+            <div class="account-card">
+              <div class="account-head">
+                <div id="accountAvatar" class="account-avatar"></div>
+                <div class="account-head-text">
+                  <div id="accountName" class="account-name"></div>
+                  <div id="accountEmail" class="account-email"></div>
+                </div>
+                <button id="accountLogout" class="ghost-button" type="button">退出登录</button>
+              </div>
+            </div>
+          </div>
+          <div class="account-section">
+            <h2 class="account-title">当前额度</h2>
+            <div class="account-card">
+              <div class="account-plan">
+                <span>当前套餐：<strong id="accountTier">免费用户</strong></span>
+                <span id="accountVipExpiry" class="account-plan-note"></span>
+              </div>
+              <div id="quotaList" class="quota-list"></div>
+              <p id="quotaHint" class="account-hint"></p>
+            </div>
+          </div>
+          <div class="account-section">
+            <h2 class="account-title">账户管理</h2>
+            <div class="account-card">
+              <div class="row">
+                <div class="row-text">
+                  <label>登录邮箱</label>
+                  <p id="accountManageEmail">—</p>
+                </div>
+                <button id="accountOpenWeb" class="ghost-button" type="button">打开网页端</button>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <label>修改密码</label>
+                  <p>暂不支持自助修改，请联系管理员在后台重置。</p>
+                </div>
+              </div>
+              <div class="row">
+                <div class="row-text">
+                  <label>同步账户信息</label>
+                  <p>从服务端拉取最新的套餐与额度。</p>
+                </div>
+                <button id="accountSync" class="ghost-button" type="button">立即同步</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p id="accountStatus" class="row-status" role="status"></p>
+      </section>
+
+      <section id="section-asr" class="panel" hidden>
         <h1>字幕识别</h1>
         <div class="row">
           <div class="row-text">

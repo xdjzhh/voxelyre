@@ -62,9 +62,18 @@ function publicAuthState(state) {
       username: user.username || user.email || "",
       displayName: user.displayName || user.nickname || user.username || user.email || "",
       email: user.email || "",
+      tier: user.tier || "free",
+      vipExpiresAt: user.vipExpiresAt || null,
+      quotas: user.quotas && typeof user.quotas === "object" ? user.quotas : null,
     } : null,
     refreshedAt: Number(state?.refreshedAt || 0) || 0,
   };
+}
+
+// 账号信息里会变的部分（昵称、邮箱、套餐、到期时间、额度）：/me 回来后与本地比对，没变就不写 storage
+function accountFingerprint(user) {
+  if (!user || typeof user !== "object") return "";
+  return JSON.stringify([user.displayName, user.email, user.tier, user.vipExpiresAt, user.quotas]);
 }
 
 async function readAuthState() {
@@ -115,6 +124,7 @@ async function clearAuthState(reason = "clear") {
 //   页面带自己的访问令牌调 POST /api/auth/pkce/authorize {challenge}，拿到 60 秒有效的 code
 //   页面 --VOX_AUTH_SUBMIT_CODE {challenge, code}--> 扩展调 POST /api/auth/token {code, verifier}
 //   服务端校验后给扩展签发独立会话（同用户、同设备），此后扩展只用自己的令牌（Authorization 头）。
+//   刚登录/注册时，页面再 --VOX_AUTH_OPEN_OPTIONS--> 扩展打开设置页的“个人中心”并关掉登录页标签。
 // 页面退出时服务端按设备把扩展会话一起吊销；页面也会经 VOX_AUTH_LOGOUT 通知扩展清掉本地状态。
 
 function base64Url(bytes) {
@@ -226,22 +236,62 @@ async function refreshAuthState(force = false) {
 async function verifyAuthWithServer(state) {
   if (!state?.token || Date.now() - authVerifiedAt < AUTH_VERIFY_INTERVAL_MS) return state;
   authVerifiedAt = Date.now();
-  let status = 0;
+  let res;
   try {
-    const res = await fetch(`${AUTH_API_BASE}/api/auth/me`, { headers: { Authorization: `Bearer ${state.token}` } });
-    status = res.status;
+    res = await fetch(`${AUTH_API_BASE}/api/auth/me`, { headers: { Authorization: `Bearer ${state.token}` } });
   } catch (_error) {
     return state; // 网络不通时沿用缓存，不下结论
   }
-  if (status === 401) {
+  if (res.status === 401) {
     const refreshed = await refreshAuthState(true);
     if (refreshed) return refreshed;
   }
-  if (status === 401 || status === 403) {
-    await clearAuthState(`verify-${status}`);
+  if (res.status === 401 || res.status === 403) {
+    await clearAuthState(`verify-${res.status}`);
     return null;
   }
+  // 200：顺带把服务端最新的账号信息（套餐、额度）写回本地，设置页“个人中心”据此显示；有变化才写，避免触发无谓的 storage 事件。
+  // refreshedAt 原样保留，这次核对不算一次令牌刷新。
+  if (res.status === 200) {
+    let data = null;
+    try { data = await res.json(); } catch (_error) { data = null; }
+    const remote = data?.user;
+    if (remote && typeof remote === "object" && accountFingerprint(remote) !== accountFingerprint(state.user)) {
+      return writeAuthState({ ...state, user: { ...state.user, ...remote }, refreshedAt: state.refreshedAt });
+    }
+  }
   return state;
+}
+
+// 设置页点退出：先让服务端吊销本浏览器（同设备）的全部会话——网页端 + 扩展，再清本地状态；服务端不通时本地照清
+async function logoutAuthState() {
+  const state = await readAuthState();
+  if (state?.token || state?.refreshToken) {
+    try {
+      await fetch(`${AUTH_API_BASE}/api/auth/logout`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(state.token ? { Authorization: `Bearer ${state.token}` } : {}) },
+        body: JSON.stringify({ refreshToken: state.refreshToken }),
+        signal: AbortSignal.timeout(5000),
+      });
+    } catch (_error) {
+      // 网络不通：服务端会话到期后自然失效
+    }
+  }
+  await clearAuthState("logout");
+}
+
+// 打开设置页并定位到某张卡片：已有设置页标签就切过去（只改 hash，页面监听 hashchange 切卡片，不重载），否则新开一个
+async function openOptionsPanel(panelId) {
+  const optionsUrl = chrome.runtime.getURL("options.html");
+  const tabs = await chrome.tabs.query({});
+  const existing = tabs.find((tab) => (tab.url || "").split("#")[0] === optionsUrl);
+  if (existing?.id) {
+    await chrome.tabs.update(existing.id, { url: `${optionsUrl}#${panelId}`, active: true });
+    if (existing.windowId != null) await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+    return;
+  }
+  await chrome.tabs.create({ url: `${optionsUrl}#${panelId}` });
 }
 
 async function getAuthStateForPopup() {
@@ -1271,8 +1321,9 @@ chrome.storage.onChanged.addListener((changes, area) => {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !message.type) return false;
 
+  // 视频页悬浮窗的“设置”按钮：打开设置页的“字幕识别”卡片
   if (message.type === "OPEN_EXTENSION_OPTIONS") {
-    chrome.runtime.openOptionsPage()
+    openOptionsPanel("section-asr")
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
     return true;
@@ -1300,9 +1351,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "AUTH_LOGOUT") {
-    clearAuthState("logout")
+    logoutAuthState()
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  // 登录页刚登录/注册并同步成功后发来：打开设置页“个人中心”，然后把发消息的登录页标签关掉
+  if (message.type === "VOX_AUTH_OPEN_OPTIONS") {
+    openOptionsPanel("section-account")
+      .then(() => sendResponse({ ok: true }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }))
+      .finally(() => {
+        const tabId = sender.tab?.id;
+        if (tabId != null) chrome.tabs.remove(tabId).catch(() => {});
+      });
     return true;
   }
 

@@ -56,6 +56,39 @@ code { color: #8b6900; }
 .ghost-button { flex: none; height: 38px; padding: 0 14px; color: #53677f; border: 1px solid #d9e7f7; border-radius: 9px; background: rgba(255,255,255,.84); font-size: 14px; font-weight: 600; white-space: nowrap; transition: color .15s ease, border-color .15s ease, background .15s ease; }
 .ghost-button:hover { color: #8b6900; border-color: #f0cf4d; background: #fff9db; }
 
+/* 个人中心：标题在卡片外、内容在卡片内（参照沉浸式翻译账户页）；未登录时显示引导块 */
+.account-signed-out { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 26px 12px 18px; text-align: center; }
+/* .account-signed-out 自带 display，会压过 hidden 属性，必须显式隐藏 */
+.account-signed-out[hidden] { display: none; }
+.account-signed-out-logo { width: 56px; height: 56px; border-radius: 14px; }
+.account-signed-out p { margin: 0; color: #8a9bb0; font-size: 15px; }
+.account-section { margin-top: 16px; }
+.account-title { margin: 0 0 8px 2px; color: #243449; font-size: 16px; font-weight: 700; }
+.account-card { padding: 14px 18px; border: 1px solid rgba(214,231,248,.94); border-radius: 14px; background: #ffffff; box-shadow: 0 3px 10px rgba(92,132,175,.06); }
+.account-head { display: flex; align-items: center; gap: 12px; }
+.account-avatar { display: flex; flex: none; align-items: center; justify-content: center; width: 40px; height: 40px; color: #ffffff; border-radius: 50%; background: linear-gradient(135deg, #4f86c4 0%, #76a9dc 100%); font-size: 17px; font-weight: 700; }
+.account-head-text { flex: 1; min-width: 0; }
+.account-name { color: #243449; font-size: 16px; font-weight: 700; }
+.account-email { margin-top: 2px; color: #8a9bb0; font-size: 14px; }
+.account-plan { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; color: #53677f; font-size: 14px; }
+.account-plan strong { font-weight: 700; }
+.account-plan strong.tier-vip { color: #8b6900; }
+.account-plan strong.tier-free { color: #243449; }
+.account-plan-note { color: #8a9bb0; font-size: 13px; }
+.quota-list { display: grid; gap: 14px; padding: 14px 0 4px; }
+.quota-list:empty { display: none; }
+.quota-item { display: grid; gap: 7px; }
+.quota-item-head { display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+.quota-name { color: #243449; font-weight: 600; }
+.quota-usage { color: #8a9bb0; font-variant-numeric: tabular-nums; }
+.quota-bar { height: 8px; overflow: hidden; border-radius: 999px; background: #e6eef8; }
+.quota-bar i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #4f86c4 0%, #76a9dc 100%); transition: width .3s ease; }
+.quota-bar.is-full i { background: #e0675f; }
+.account-hint { margin: 6px 0 4px; color: #8a9bb0; font-size: 13px; }
+.account-hint:empty { display: none; }
+.account-card .row { padding: 12px 0; }
+.account-card .row:last-of-type { padding-bottom: 6px; }
+
 /* 生效网站列表 */
 .site-list { margin: 0; padding: 0; list-style: none; }
 .site-item { display: flex; align-items: center; gap: 12px; padding: 13px 0; border-bottom: 1px solid rgba(214,231,248,.7); }
