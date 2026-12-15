@@ -5,6 +5,17 @@ __pycache__/
 .env
 **/.env
 !nginx/.env
+!frp/.env
+# 密钥与生产覆盖项（AccessKey、token 等）放 *.env.production，仓库是公开的
+*.env.production
+# 开发机本机覆盖（有 .env.production 时盖回本地开发值），同样不进 git
+*.env.local
+# 手工记录的账号/AccessKey 明文（阿里云 RAM、管理员密码），绝不进 git
+nginx/Access
+
+# TLS certificates and acme.sh account state (nginx/certs, nginx/acme hold private keys)
+nginx/certs/
+nginx/acme/
 .venv/
 venv/
 env/

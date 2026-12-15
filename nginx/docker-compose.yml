@@ -7,18 +7,142 @@ services:
     container_name: voxelyre-nginx
     env_file:
       - .env
+      # 后加载的覆盖先加载的同名变量：.env（模板）→ .env.production（生产密钥/生产值，不进 git）→ .env.local（开发机用它盖回本地值，不进 git）。后两个可选。
+      # 注意：这只影响容器运行时环境变量；compose 文件里的 ${VAR} 插值只认项目 .env，后两个文件覆盖不了，需要覆盖的值不要走插值。
+      - path: .env.production
+        required: false
+      - path: .env.local
+        required: false
     ports:
       - "${NGINX_HTTP_PORT:-80}:80"
+      - "443:443"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
-      - ./conf.d/default.conf:/etc/nginx/conf.d/default.conf:ro
+      # 两个站点配置都挂进容器，启动时由 docker/45-select-site.sh 按运行时变量 NGINX_SITE_CONF 选一个作为 conf.d/default.conf：
+      #   留空 = default.conf（生产 HTTPS，需要 ./certs 里已有证书）；./conf.d/dev-http.conf = 纯 HTTP（本地开发 / 排障）。两者共用 locations.conf。
+      # 不用 ${NGINX_SITE_CONF} 插值选文件：compose 插值只认项目 .env，.env.production / .env.local 覆盖不了（NGINX_HTTP_PORT 同理，只放 .env）。
+      - ./conf.d/default.conf:/etc/nginx/sites/default.conf:ro
+      - ./conf.d/dev-http.conf:/etc/nginx/sites/dev-http.conf:ro
+      - ./conf.d/locations.conf:/etc/nginx/locations.conf:ro
+      - ./certs:/etc/nginx/certs:ro
       - ./logs:/var/log/nginx
     restart: unless-stopped
+    depends_on:
+      frps:
+        condition: service_started
+      # auth_request 的上游 auth 在 nginx 启动时解析，必须等 auth 健康后再起 nginx
+      auth:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1/health"]
       interval: 10s
       timeout: 5s
       retries: 3
       start_period: 5s
+
+  # frp 服务端：接收 B/C 节点 frpc 的反向连接，把后端端口暴露在 Docker 内网（frps:18765 等）供 nginx 上游使用。
+  # 只有 7000（控制连接）发布到公网；remotePort 不发布，外网无法直达后端。
+  frps:
+    image: snowdreamtech/frps:0.61.1
+    container_name: voxelyre-frps
+    env_file:
+      - .env
+      # 后加载的覆盖先加载的同名变量：.env（模板）→ .env.production（生产密钥/生产值，不进 git）→ .env.local（开发机用它盖回本地值，不进 git）。后两个可选。
+      # 注意：这只影响容器运行时环境变量；compose 文件里的 ${VAR} 插值只认项目 .env，后两个文件覆盖不了，需要覆盖的值不要走插值。
+      - path: .env.production
+        required: false
+      - path: .env.local
+        required: false
+    volumes:
+      - ./frps.toml:/etc/frp/frps.toml:ro
+    ports:
+      - "7000:7000"
+    restart: unless-stopped
+
+  # 证书签发与自动续期：Let's Encrypt，DNS-01 验证走阿里云 DNS API（Ali_Key / Ali_Secret 在 .env.production）。
+  # 首次签发执行一次：docker compose exec acme sh /issue.sh
+  # 之后容器内 cron 每天检查、约 60 天自动续期并写入 ./certs；nginx 容器里的 50-cert-watcher.sh 检测到变化后 reload。
+  # ./acme 挂到镜像的 LE_CONFIG_HOME=/acme.sh（纯配置目录，程序在 /usr/local/bin/acme.sh），
+  # 保存 acme.sh 账户与域名配置（含 AccessKey）；./certs 保存证书私钥。两者都不进 git。
+  acme:
+    image: neilpang/acme.sh:3.1.1
+    container_name: voxelyre-acme
+    command: daemon
+    env_file:
+      - .env
+      # 后加载的覆盖先加载的同名变量：.env（模板）→ .env.production（生产密钥/生产值，不进 git）→ .env.local（开发机用它盖回本地值，不进 git）。后两个可选。
+      # 注意：这只影响容器运行时环境变量；compose 文件里的 ${VAR} 插值只认项目 .env，后两个文件覆盖不了，需要覆盖的值不要走插值。
+      - path: .env.production
+        required: false
+      - path: .env.local
+        required: false
+    volumes:
+      - ./acme:/acme.sh
+      - ./certs:/certs
+      - ./docker/acme-issue.sh:/issue.sh:ro
+    restart: unless-stopped
+
+  # 鉴权服务（源码在 ../auth_golang）：注册 / 登录 / 令牌，给 nginx auth_request 校验登录态与额度，给 B/C 提供额度租约接口。
+  # 密钥（JWT、节点密钥、数据库密码、初始管理员）全部来自 .env → .env.production → .env.local 注入的运行时环境变量，不写在这里。
+  # 不用 ${POSTGRES_PASSWORD:?...} 这类插值：compose 插值只认项目 .env，.env.production 里的真实值会被当成空。
+  # 与 nginx 同在一个 compose 网络，nginx 用服务名 auth:8090 访问（AUTH_BACKENDS）。
+  auth:
+    build:
+      context: ../auth_golang
+      dockerfile: docker/Dockerfile
+    image: voxelyre-auth:1.0
+    container_name: voxelyre-auth
+    restart: unless-stopped
+    env_file:
+      - .env
+      # 后加载的覆盖先加载的同名变量：.env（模板）→ .env.production（生产密钥/生产值，不进 git）→ .env.local（开发机用它盖回本地值，不进 git）。后两个可选。
+      - path: .env.production
+        required: false
+      - path: .env.local
+        required: false
+    environment:
+      # 固定值，会覆盖 env_file 里的同名变量：容器内监听所有地址；数据库按 compose 服务名访问。
+      AUTH_HOST: 0.0.0.0
+      AUTH_PORT: "8090"
+      POSTGRES_HOST: auth-db
+      POSTGRES_PORT: "5432"
+    ports:
+      # 只发布到宿主机回环，供登录服务器 curl 排障；nginx 走 compose 网络不经过它。
+      # B/C 节点访问 /internal/* 的通路在接入 B/C 时再定，绝不能对公网开放 8090（docs/多服务器鉴权与网络隔离方案.md 2.1）。
+      - "127.0.0.1:8090:8090"
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  # 鉴权服务的数据库：不发布任何端口，只有同一 compose 网络里的 auth 能连；数据在具名卷 auth-db-data。
+  # POSTGRES_PASSWORD / POSTGRES_USER / POSTGRES_DB 来自 env_file；备份：docker compose exec -T auth-db pg_dump -U voxelyre voxelyre_auth > auth.sql
+  auth-db:
+    image: postgres:17
+    container_name: voxelyre-auth-db
+    restart: unless-stopped
+    env_file:
+      - .env
+      # 后加载的覆盖先加载的同名变量：.env（模板）→ .env.production（生产密钥/生产值，不进 git）→ .env.local（开发机用它盖回本地值，不进 git）。后两个可选。
+      - path: .env.production
+        required: false
+      - path: .env.local
+        required: false
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+volumes:
+  auth-db-data:

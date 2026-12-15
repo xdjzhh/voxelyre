@@ -1,0 +1,6 @@
+# Linux B/C 节点叠加此文件（服务通常只绑定 127.0.0.1，需要 host 网络才能访问）：
+#   docker compose -f docker-compose.yml -f docker-compose.linux.yml up -d
+# 并在 .env.production 里设 FRP_LOCAL_IP=127.0.0.1（.env 里的 host.docker.internal 是 Windows 默认值）
+services:
+  frpc:
+    network_mode: host

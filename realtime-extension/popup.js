@@ -58,10 +58,10 @@ function enhanceSelect(select) {
     item.innerHTML = `<span class="select-option-icon">${getSelectIcon(option.value)}</span><span class="select-option-label"></span>`;
     item.querySelector(".select-option-label").textContent = option.textContent;
     item.addEventListener("click", () => {
-      if (select.value !== option.value) {
-        select.value = option.value;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      // 同值也派发 change：storage 里没有 rtMode 时（首次安装 / 换 ID 后清空），下拉框默认显示“内置模型”
+      // 但页面并没有在跑任何方案，此时再点同一项必须能启动它，不能因为“值没变”被吞掉。
+      select.value = option.value;
+      select.dispatchEvent(new Event("change", { bubbles: true }));
       close();
       trigger.focus();
     });

@@ -1,0 +1,19 @@
+# 【已被取代，仅作参考】现行生产方案把 auth / auth-db 直接放进 nginx/docker-compose.yml（与 nginx 同网络，nginx 用 auth:8090 访问），
+# 因为 B/C 节点经 frp 隧道接入、与 A 之间没有内网直连，下面“绑定 A 内网 IP + ufw 放行 B/C”的前提不再成立。不要再使用本文件。
+# 生产覆盖文件（Linux 主机 A）：auth 以 host 网络运行并只绑定内网 IP，
+# 由主机防火墙（INPUT 链 / ufw）只放行 B/C 访问 8090；数据库只在回环地址发布给 auth。
+# 用法：docker compose -f docker-compose.yml -f docker-compose.host.yml up -d
+# 本地 Docker Desktop 调试不要带这个文件，直接 docker compose up -d。
+services:
+  auth:
+    network_mode: host
+    ports: !reset []
+    environment:
+      # 绑定 A 的内网 IP（不能是 0.0.0.0，否则等于对公网开放，且绕过 nginx 的限流）
+      AUTH_HOST: ${AUTH_BIND_IP:?Set AUTH_BIND_IP to the internal IP of host A}
+      POSTGRES_HOST: 127.0.0.1
+
+  auth-db:
+    # 仅供同机（host 网络）的 auth 访问，B/C 和公网都连不到
+    ports:
+      - "127.0.0.1:5432:5432"

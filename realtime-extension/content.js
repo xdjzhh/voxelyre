@@ -3206,33 +3206,7 @@ function stopCapture() {
 }
 
 // ---------- 消息 ----------
-function readPageAuthState() {
-  try {
-    const raw = localStorage.getItem("micro-english-auth");
-    const parsed = raw ? JSON.parse(raw) : null;
-    const source = parsed?.state && typeof parsed.state === "object" ? parsed.state : parsed;
-    const token = String(source?.token || source?.accessToken || "").trim();
-    const refreshToken = String(source?.refreshToken || "").trim();
-    if (!token && !refreshToken) return { ok: true, auth: null };
-    return {
-      ok: true,
-      auth: {
-        token,
-        refreshToken,
-        user: source?.user && typeof source.user === "object" ? source.user : null,
-        deviceId: String(localStorage.getItem("ll_device_id") || source?.deviceId || "").trim(),
-      },
-    };
-  } catch (error) {
-    return { ok: false, error: error.message || String(error) };
-  }
-}
-
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.type === "AUTH_READ_PAGE_STATE") {
-    sendResponse(readPageAuthState());
-    return true;
-  }
   // popup 方案控制入口（三方案切换已迁移到扩展弹窗界面）
   if (msg.type === "ACTIVATE_MODE") {
     void activateMode(msg.mode);

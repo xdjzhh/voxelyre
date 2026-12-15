@@ -1,0 +1,14 @@
+services:
+  frpc:
+    image: snowdreamtech/frpc:0.61.1
+    container_name: voxelyre-frpc
+    env_file:
+      - .env
+      # 密钥 / 节点覆盖放 .env.production（不进 git）；可选文件，不存在也能启动
+      - path: .env.production
+        required: false
+    volumes:
+      - ./frpc.toml:/etc/frp/frpc.toml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: unless-stopped

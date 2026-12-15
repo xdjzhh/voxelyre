@@ -1,0 +1,41 @@
+# frpc（B/C 节点侧）。把本目录复制到每台 B/C 机器，在 .env.production 填好密钥后 docker compose up -d。
+# 规则：
+#   1. remotePort 在所有节点间全局唯一（两台机器不能同时申请 18765）。
+#   2. 每个节点只保留自己实际运行的 [[proxies]] 段，其余删掉。
+#   3. 云主机 nginx/.env 里对应的 *_BACKENDS 填 frps:<remotePort>。
+serverAddr = "{{ .Envs.FRP_SERVER_ADDR }}"
+serverPort = 7000
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+# 云主机 frps 强制 TLS
+transport.tls.enable = true
+
+# 首次连不上云主机就退出，交给 docker 重启策略重试；连上后断线由 frpc 自动重连
+loginFailExit = true
+
+# localIP 来自 .env.production 的 FRP_LOCAL_IP：
+#   Windows + Docker Desktop：host.docker.internal（服务发布在宿主机端口）
+#   Linux（docker-compose.linux.yml，host 网络）：127.0.0.1
+
+[[proxies]]
+name = "asr"
+type = "tcp"
+localIP = "{{ .Envs.FRP_LOCAL_IP }}"
+localPort = 8765
+remotePort = 18765
+
+[[proxies]]
+name = "realtime"
+type = "tcp"
+localIP = "{{ .Envs.FRP_LOCAL_IP }}"
+localPort = 8780
+remotePort = 18780
+
+[[proxies]]
+name = "language"
+type = "tcp"
+localIP = "{{ .Envs.FRP_LOCAL_IP }}"
+localPort = 8080
+remotePort = 18080

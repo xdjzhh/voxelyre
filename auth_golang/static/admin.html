@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>后台管理 · 听与说 Voxelyre</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="admin-page">
+  <div class="admin-wrap">
+    <header class="admin-header">
+      <div class="brand" style="justify-content:flex-start;margin:0">
+        <span class="brand-logo"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="9" width="3" height="6" rx="1.5"/><rect x="8" y="5" width="3" height="14" rx="1.5"/><rect x="13" y="7" width="3" height="10" rx="1.5"/><rect x="18" y="10" width="3" height="4" rx="1.5"/></svg></span>
+        <span class="brand-name">听与说 Voxelyre</span>
+        <h1>后台管理</h1>
+      </div>
+      <div class="row-actions">
+        <span id="whoami" class="hint" style="margin:0"></span>
+        <a class="btn btn-ghost btn-sm" href="/login">登录页</a>
+        <button class="btn btn-ghost btn-sm" id="logout" type="button">退出登录</button>
+      </div>
+    </header>
+
+    <div class="alert alert-error" id="alert" role="alert" hidden></div>
+
+    <section class="panel">
+      <h2>套餐额度</h2>
+      <div class="plans-grid" id="plans-grid"></div>
+      <div class="row-actions" style="margin-top:12px">
+        <button class="btn btn-primary btn-sm" id="plans-save" type="button" style="width:auto">保存套餐</button>
+        <span class="hint" style="margin:0">explain 按次计费；talk 按秒计费（3600 秒 = 1 小时）。</span>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>用户</h2>
+      <div class="toolbar">
+        <input type="search" id="q" placeholder="按邮箱或昵称搜索">
+        <button class="btn btn-ghost btn-sm" id="search" type="button">搜索</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>邮箱</th><th>昵称</th><th>身份</th><th>VIP 到期</th><th>场景解析（今日）</th><th>实时对话</th><th>状态</th><th>操作</th></tr></thead>
+          <tbody id="users"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <span id="pager-info"></span>
+        <button class="btn btn-ghost btn-sm" id="prev" type="button">上一页</button>
+        <button class="btn btn-ghost btn-sm" id="next" type="button">下一页</button>
+      </div>
+    </section>
+  </div>
+
+  <dialog id="action-dialog">
+    <h3 id="action-title"></h3>
+    <p id="action-body"></p>
+    <label class="field" style="margin-bottom:12px"><input id="action-input" type="text" placeholder=""></label>
+    <div class="row-actions">
+      <button class="btn btn-primary btn-sm" id="action-ok" type="button">确定</button>
+      <button class="btn btn-ghost btn-sm" id="action-cancel" type="button">取消</button>
+    </div>
+  </dialog>
+
+  <script src="/static/admin.js"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+# 本文件只用于单独开发 / 调试 auth（cd auth_golang && docker compose up -d，发布在宿主 127.0.0.1:8090）。
+# 生产完整栈（nginx + frps + acme + auth + auth-db）在 nginx/docker-compose.yml，密钥遵循 nginx/.env → .env.production → .env.local 的三层约定；
+# 两套 compose 不要同时运行（容器名 voxelyre-auth / voxelyre-auth-db 和端口 8090 相同）。
+services:
+  auth:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: voxelyre-auth:1.0
+    container_name: voxelyre-auth
+    restart: unless-stopped
+    # 密钥（JWT、节点密钥、数据库密码、初始管理员）只放在 auth_golang/.env，不进镜像和仓库
+    env_file: .env
+    environment:
+      AUTH_HOST: 0.0.0.0
+      AUTH_PORT: "8090"
+      # 同一 compose 里的数据库按服务名访问
+      POSTGRES_HOST: auth-db
+      POSTGRES_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-voxelyre_auth}
+      POSTGRES_USER: ${POSTGRES_USER:-voxelyre}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+    ports:
+      # 只发布给 nginx（同机）和 B/C（内网）。生产把 AUTH_BIND_IP 设为 A 的内网 IP，
+      # 并用 DOCKER-USER 规则只放行 B/C 访问 8090；本地调试保持 127.0.0.1。
+      - "${AUTH_BIND_IP:-127.0.0.1}:${AUTH_BIND_PORT:-8090}:8090"
+    depends_on:
+      auth-db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  auth-db:
+    image: postgres:17
+    container_name: voxelyre-auth-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-voxelyre_auth}
+      POSTGRES_USER: ${POSTGRES_USER:-voxelyre}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - auth-db-data:/var/lib/postgresql/data
+    expose:
+      - "5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+    # 数据库不发布到宿主机；需要用本地工具连时临时加 ports: 127.0.0.1:5433:5432
+
+volumes:
+  auth-db-data:

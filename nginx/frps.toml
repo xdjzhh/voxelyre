@@ -1,0 +1,17 @@
+# frps（云主机 A 侧）。由 nginx/docker-compose.yml 的 frps 服务加载，密钥从 nginx/.env 的 FRP_TOKEN 注入。
+# 云主机防火墙只需放行 7000/tcp（B/C 节点 frpc 的控制连接）；
+# 18765~18799 及 18080 只在 Docker 内网监听，供 nginx 上游（frps:18765 等）访问，不对公网发布。
+bindAddr = "0.0.0.0"
+bindPort = 7000
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_TOKEN }}"
+
+# 强制 TLS，frpc 侧必须 transport.tls.enable = true
+transport.tls.force = true
+
+# 只允许 frpc 申请这些 remotePort（见 frp/frpc.toml：asr 18765、realtime 18780、language 18080），防止节点在 A 上开其他端口
+allowPorts = [
+  { start = 18765, end = 18799 },
+  { single = 18080 }
+]

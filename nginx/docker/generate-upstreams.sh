@@ -36,3 +36,4 @@ EOF
 write_upstream asr_backend "${ASR_BACKENDS:-}"
 write_upstream realtime_backend "${REALTIME_BACKENDS:-}"
 write_upstream language_resource_backend "${LANGUAGERESOURCE_BACKENDS:-}"
+write_upstream auth_backend "${AUTH_BACKENDS:-}"

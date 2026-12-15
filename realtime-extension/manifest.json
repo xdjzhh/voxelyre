@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArDI3uonobRFlbU1B4Yw7NU22DI4+x9CDVsp2tZyXLi9w+XYgiiCa2SPSf42+yNaQbc+wmUfTP8rKlfrmUSWWVnB3aIdHBRyW3ns/IsIwkTrOd3km/TU5e0qvsNTIcg+7MuJdV7DzWqhU5tQX5NiflN+wPB5A6oPZslU+8SUh6Q7vmMNh4cIFsBe/FPkvtBmMABEHstKwAXvZrtcnUSVMqh0iPxPAwppJW+GZPcRcURCGtfJfhvtCvgsUxRludb1uwelkrqHb11GKN+dLwpOvWCsSatGsA9wkRxMFMhGmQkLMiJESFzkqgqxIeApXTvk2US3AhkpcMTLBsPT5oMTQ1wIDAQAB",
   "content_security_policy": {
     "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
   },
@@ -29,7 +30,8 @@
     "https://*/*"
   ],
   "host_permissions": [
-    "https://www.trylingolens.com/*",
+    "https://voxelyre.com/*",
+    "https://www.voxelyre.com/*",
     "https://*.aliyuncs.com/*",
     "https://www.youtube.com/*",
     "https://*.googlevideo.com/*",
@@ -67,6 +69,25 @@
       "js": ["inject.js"],
       "run_at": "document_start",
       "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://voxelyre.com/*",
+        "https://www.voxelyre.com/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["auth-bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "https://voxelyre.com/*",
+        "https://www.voxelyre.com/*",
+        "http://127.0.0.1/*"
+      ],
+      "js": ["auth-content.js"],
+      "run_at": "document_start"
     }
   ],
   "web_accessible_resources": [

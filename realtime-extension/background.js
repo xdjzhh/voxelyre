@@ -16,19 +16,22 @@ const LEGACY_ASR_WS_URLS = new Set([
 ]);
 
 // ---------- 账号认证 ----------
-// 登录地址和 API 基地址集中配置，后续替换服务端时只需修改这里。
-const AUTH_LOGIN_URL = "https://www.trylingolens.com/login";
-const AUTH_API_BASE = "https://www.trylingolens.com";
+// 登录地址和 API 基地址来自 gateway-config.js 的环境开关（VOXELYRE_ENV），与网关同源。
+const AUTH_LOGIN_URL = `${globalThis.VOXELYRE_AUTH_ORIGIN}/login`;
+const AUTH_API_BASE = globalThis.VOXELYRE_AUTH_ORIGIN;
 const AUTH_REFRESH_PATH = "/api/auth/refresh";
+const AUTH_TOKEN_PATH = "/api/auth/token";
 const AUTH_STORAGE_KEY = "realtimeAuthState";
-const AUTH_PAGE_HOST = "https://www.trylingolens.com/*";
-const AUTH_POLL_MS = 1500;
-const AUTH_POLL_MAX_MS = 10 * 60 * 1000;
+const AUTH_PAGE_HOST = `${globalThis.VOXELYRE_AUTH_ORIGIN}/*`;
 const AUTH_REFRESH_INTERVAL_MS = 8 * 60 * 1000;
-let authLoginTabId = null;
-let authPollTimer = null;
-let authPollStartedAt = 0;
+// 弹窗每 1.5 秒拉一次状态，向服务端核对登录态最多 10 秒一次
+const AUTH_VERIFY_INTERVAL_MS = 10 * 1000;
+// 等待中的 PKCE 登录：challenge -> verifier，页面拿到 code 后按 challenge 找回 verifier；1 小时没用掉就清
+const PKCE_STORAGE_KEY = "pkce_login_sessions";
+const PKCE_SESSION_TTL_MS = 60 * 60 * 1000;
 let authRefreshPromise = null;
+let authVerifiedAt = 0;
+let authSubmitChain = Promise.resolve();
 
 function normalizeAuthState(value) {
   const source = value?.state && typeof value.state === "object" ? value.state : value;
@@ -69,6 +72,26 @@ async function readAuthState() {
   return normalizeAuthState(result[AUTH_STORAGE_KEY]) || null;
 }
 
+// /asr/ /realtime/ /languageResource/ 经 nginx auth_request 校验登录态：
+// fetch 用 Authorization 头；WebSocket 加不了头，用 ?access_token= 传（鉴权服务从 X-Original-URI 里取）。
+// 受保护请求前确保拿到了登录态。登录态只来自登录页推送的一次性授权码（PKCE，见下方）：
+// 推送由页面在登录后 / 带着登录态加载时主动发起，扩展不向页面索要；本地没有时本次请求按未登录处理
+async function currentAuthState() {
+  const state = await readAuthState();
+  return state?.token ? state : null;
+}
+
+async function authBearerHeader() {
+  const state = await currentAuthState();
+  return state?.token ? { Authorization: `Bearer ${state.token}` } : {};
+}
+
+async function withAccessToken(url) {
+  const state = await currentAuthState();
+  if (!state?.token) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}access_token=${encodeURIComponent(state.token)}`;
+}
+
 async function writeAuthState(next) {
   const normalized = normalizeAuthState(next);
   if (!normalized) return null;
@@ -86,73 +109,77 @@ async function clearAuthState(reason = "clear") {
   addLog(`账号状态已清理: ${reason}`);
 }
 
-async function saveAuthFromPage(value) {
-  const pageAuth = normalizeAuthState(value?.auth ?? value);
-  if (!pageAuth) return false;
-  const previous = await readAuthState();
-  const sameUser = JSON.stringify(previous?.user || null) === JSON.stringify(pageAuth.user || null);
-  if (previous
-      && previous.token === pageAuth.token
-      && previous.refreshToken === pageAuth.refreshToken
-      && previous.authSessionId === pageAuth.authSessionId
-      && previous.deviceId === pageAuth.deviceId
-      && sameUser) {
-    stopAuthPagePolling();
-    return true;
+// ---------- 扩展登录：PKCE（与沉浸式翻译的浏览器扩展同一套流程） ----------
+// 页面不把令牌交给扩展，只推送一次性授权码：
+//   页面 --VOX_AUTH_GET_CHALLENGE--> 扩展生成 verifier，返回 challenge = base64url(SHA-256(verifier))
+//   页面带自己的访问令牌调 POST /api/auth/pkce/authorize {challenge}，拿到 60 秒有效的 code
+//   页面 --VOX_AUTH_SUBMIT_CODE {challenge, code}--> 扩展调 POST /api/auth/token {code, verifier}
+//   服务端校验后给扩展签发独立会话（同用户、同设备），此后扩展只用自己的令牌（Authorization 头）。
+// 页面退出时服务端按设备把扩展会话一起吊销；页面也会经 VOX_AUTH_LOGOUT 通知扩展清掉本地状态。
+
+function base64Url(bytes) {
+  let text = "";
+  for (const byte of bytes) text += String.fromCharCode(byte);
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function readPkceSessions() {
+  const result = await chrome.storage.local.get(PKCE_STORAGE_KEY);
+  return result[PKCE_STORAGE_KEY] && typeof result[PKCE_STORAGE_KEY] === "object" ? result[PKCE_STORAGE_KEY] : {};
+}
+
+async function createPkceChallenge() {
+  const verifier = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier)));
+  const challenge = base64Url(digest);
+  const sessions = await readPkceSessions();
+  const now = Date.now();
+  for (const key of Object.keys(sessions)) {
+    if (!sessions[key] || now - sessions[key].createdAt > PKCE_SESSION_TTL_MS) delete sessions[key];
   }
-  await writeAuthState({
-    ...previous,
-    ...pageAuth,
-    refreshedAt: Date.now(),
-  });
-  stopAuthPagePolling();
-  addLog(`账号登录状态已同步${pageAuth.user?.username ? `: ${pageAuth.user.username}` : ""}`);
-  return true;
+  sessions[challenge] = { verifier, createdAt: now };
+  await chrome.storage.local.set({ [PKCE_STORAGE_KEY]: sessions });
+  return { challenge, expiresIn: 60 };
 }
 
-function requestAuthPageState(tabId = authLoginTabId) {
-  if (!Number.isInteger(tabId)) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    chrome.tabs.sendMessage(tabId, { type: "AUTH_READ_PAGE_STATE" }, (response) => {
-      void chrome.runtime.lastError;
-      if (response?.auth || response?.token || response?.refreshToken) {
-        void saveAuthFromPage(response).then(
-          () => resolve(response),
-          () => resolve(response),
-        );
-      } else {
-        resolve(response || null);
-      }
+async function takePkceVerifier(challenge) {
+  const sessions = await readPkceSessions();
+  const item = sessions[challenge];
+  delete sessions[challenge];
+  await chrome.storage.local.set({ [PKCE_STORAGE_KEY]: sessions });
+  if (!item || Date.now() - item.createdAt > PKCE_SESSION_TTL_MS) return null;
+  return item.verifier;
+}
+
+// 用页面推送的一次性 code 兑换扩展自己的会话。多个页面同时推送时按顺序处理，避免乱序覆盖
+async function exchangeCodeForSession(challenge, code) {
+  const run = authSubmitChain.then(async () => {
+    const verifier = await takePkceVerifier(challenge);
+    if (!verifier) throw Object.assign(new Error("unknown or expired challenge"), { code: "unknown_challenge" });
+    const response = await fetch(`${AUTH_API_BASE}${AUTH_TOKEN_PATH}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, verifier }),
     });
-  });
-}
-
-function stopAuthPagePolling() {
-  if (authPollTimer) clearInterval(authPollTimer);
-  authPollTimer = null;
-  authPollStartedAt = 0;
-}
-
-function startAuthPagePolling(tabId) {
-  stopAuthPagePolling();
-  authLoginTabId = Number.isInteger(tabId) ? tabId : null;
-  if (authLoginTabId === null) return;
-  authPollStartedAt = Date.now();
-  requestAuthPageState(authLoginTabId);
-  authPollTimer = setInterval(() => {
-    if (Date.now() - authPollStartedAt > AUTH_POLL_MAX_MS) {
-      stopAuthPagePolling();
-      return;
+    if (!response.ok) {
+      throw Object.assign(new Error(`HTTP ${response.status}`), { code: `http_${response.status}`, status: response.status });
     }
-    requestAuthPageState(authLoginTabId);
-  }, AUTH_POLL_MS);
-}
-
-async function syncAuthFromOpenTabs() {
-  const tabs = await chrome.tabs.query({ url: [AUTH_PAGE_HOST] });
-  await Promise.all(tabs
-    .filter((tab) => Number.isInteger(tab.id))
-    .map((tab) => requestAuthPageState(tab.id)));
+    const payload = await response.json();
+    const exchanged = normalizeAuthState({
+      token: payload.token,
+      refreshToken: payload.refreshToken,
+      user: payload.user,
+      deviceId: payload.deviceId,
+      authSessionId: payload.authSessionId || payload.sessionId || payload.loginSessionId,
+    });
+    if (!exchanged?.token) throw new Error("token response missing token");
+    await writeAuthState(exchanged);
+    addLog(`账号登录状态已同步（扩展独立会话）${exchanged.user?.username ? `: ${exchanged.user.username}` : ""}`);
+    return publicAuthState(exchanged);
+  });
+  // 链上任何一次失败都不影响之后的提交
+  authSubmitChain = run.catch(() => {});
+  return run;
 }
 
 async function refreshAuthState(force = false) {
@@ -161,16 +188,12 @@ async function refreshAuthState(force = false) {
   if (!current?.refreshToken) return current;
   if (!force && current.refreshedAt && Date.now() - current.refreshedAt < AUTH_REFRESH_INTERVAL_MS) return current;
   authRefreshPromise = (async () => {
-    const deviceId = current.deviceId
-      || (globalThis.crypto?.randomUUID
-        ? globalThis.crypto.randomUUID()
-        : `rt-${Date.now()}-${Math.random().toString(36).slice(2)}`);
     try {
+      // 会话的 device_id 以登录/兑换时为准，服务端不再按请求体改写
       const response = await fetch(`${AUTH_API_BASE}${AUTH_REFRESH_PATH}`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        credentials: "include",
-        body: JSON.stringify({ refreshToken: current.refreshToken, deviceId }),
+        body: JSON.stringify({ refreshToken: current.refreshToken }),
       });
       if (response.status === 401 || response.status === 403) {
         await clearAuthState(`refresh-${response.status}`);
@@ -182,7 +205,7 @@ async function refreshAuthState(force = false) {
         token: payload.token,
         refreshToken: payload.refreshToken || current.refreshToken,
         user: payload.user || current.user,
-        deviceId: payload.deviceId || deviceId,
+        deviceId: payload.deviceId || current.deviceId,
         authSessionId: payload.authSessionId || payload.sessionId || payload.loginSessionId || current.authSessionId,
       });
       if (!next) throw new Error("refresh response missing token");
@@ -197,10 +220,36 @@ async function refreshAuthState(force = false) {
   return authRefreshPromise;
 }
 
+// 向服务端核对一次登录态：登录页点退出会调 /api/auth/logout 吊销会话并清掉页面 localStorage，
+// 但登录页标签关掉后扩展读不到页面，只能问服务端。/api/auth/me 同时检查会话是否已吊销、账号是否被停用。
+// 401 时先强制刷新一次（排除访问令牌过期），刷新也被拒才判定为已退出；403（停用）直接清理。
+async function verifyAuthWithServer(state) {
+  if (!state?.token || Date.now() - authVerifiedAt < AUTH_VERIFY_INTERVAL_MS) return state;
+  authVerifiedAt = Date.now();
+  let status = 0;
+  try {
+    const res = await fetch(`${AUTH_API_BASE}/api/auth/me`, { headers: { Authorization: `Bearer ${state.token}` } });
+    status = res.status;
+  } catch (_error) {
+    return state; // 网络不通时沿用缓存，不下结论
+  }
+  if (status === 401) {
+    const refreshed = await refreshAuthState(true);
+    if (refreshed) return refreshed;
+  }
+  if (status === 401 || status === 403) {
+    await clearAuthState(`verify-${status}`);
+    return null;
+  }
+  return state;
+}
+
 async function getAuthStateForPopup() {
-  await syncAuthFromOpenTabs();
-  const state = await refreshAuthState(false);
-  return publicAuthState(state || await readAuthState());
+  const state = (await refreshAuthState(false)) || (await readAuthState());
+  // /me 只在后台核对：popup 先按本地令牌立即返回，不等这次网络往返（service worker 被唤醒时几乎总要重新建连，一次要几百毫秒到几秒）；
+  // 核对结果（刷新成功 / 401、403 后清理）写入 storage，由 popup 的下一次轮询带出。
+  void verifyAuthWithServer(state);
+  return publicAuthState(state);
 }
 
 async function openAuthLoginTab() {
@@ -208,22 +257,11 @@ async function openAuthLoginTab() {
   const existing = tabs.find((tab) => /\/login(?:[/?#]|$)/i.test(tab.url || ""));
   if (existing?.id) {
     await chrome.tabs.update(existing.id, { active: true });
-    startAuthPagePolling(existing.id);
     return existing.id;
   }
   const tab = await chrome.tabs.create({ url: AUTH_LOGIN_URL });
-  if (tab?.id) startAuthPagePolling(tab.id);
   return tab?.id ?? null;
 }
-
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (tabId === authLoginTabId && changeInfo.status === "complete") requestAuthPageState(tabId);
-});
-chrome.tabs.onRemoved.addListener((tabId) => {
-  if (tabId !== authLoginTabId) return;
-  authLoginTabId = null;
-  stopAuthPagePolling();
-});
 
 let stats = { A: { chunks: 0, bytes: 0 }, B: { chunks: 0, bytes: 0 } };
 let logs = [];
@@ -314,7 +352,7 @@ async function closeRealtimeTalkWs(reason = "client_stop") {
 
 async function ensureRealtimeTalkWs(startMessage) {
   if (realtimeTalkWs && (realtimeTalkWs.readyState === WebSocket.OPEN || realtimeTalkWs.readyState === WebSocket.CONNECTING)) return;
-  const socket = new WebSocket(DEFAULT_REALTIME_TALK_WS);
+  const socket = new WebSocket(await withAccessToken(DEFAULT_REALTIME_TALK_WS));
   realtimeTalkWs = socket;
   realtimeTalkReady = false;
   realtimeTalkExpectedClose = false;
@@ -555,7 +593,7 @@ async function ensureWS(config = sessionConfig) {
 
   const generation = ++wsGeneration;
   addLog(`创建 ASR ${local ? "Worker" : "WebSocket"} #${generation}`);
-  const socket = local ? new LocalAsrTransport() : new WebSocket(wsUrl);
+  const socket = local ? new LocalAsrTransport() : new WebSocket(await withAccessToken(wsUrl));
   pcmReady = false;
   ws = socket;
   socket.binaryType = "arraybuffer";
@@ -1147,6 +1185,7 @@ async function queryDictionary(text, to) {
     // to 为目标语言的英文名（如 English）；不传时后端默认翻译成简体中文
     const target = String(to || "").trim();
     const res = await fetch(`${DICT_API_BASE}/ai/translate?q=${encodeURIComponent(q)}${target ? `&to=${encodeURIComponent(target)}` : ""}`, {
+      headers: await authBearerHeader(),
       signal: AbortSignal.timeout(20000),
     });
     const body = await res.json();
@@ -1164,7 +1203,7 @@ async function queryDictionary(text, to) {
   }
   tried.push("ecdict");
   try {
-    const res = await fetch(`${DICT_API_BASE}/dict/word?q=${encodeURIComponent(q)}`);
+    const res = await fetch(`${DICT_API_BASE}/dict/word?q=${encodeURIComponent(q)}`, { headers: await authBearerHeader() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = await res.json();
     return { ok: true, found: Boolean(body?.data), data: body?.data ? { ...body.data, source: "ecdict", tried } : null, tried };
@@ -1211,7 +1250,7 @@ async function explainWithAi({ text, context, from, to }) {
   try {
     const res = await fetch(`${DICT_API_BASE}/ai/explain`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...(await authBearerHeader()) },
       body: JSON.stringify({ text: q, context: String(context || ""), from, to }),
       signal: AbortSignal.timeout(60000),
     });
@@ -1261,17 +1300,38 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "AUTH_LOGOUT") {
-    stopAuthPagePolling();
-    authLoginTabId = null;
     clearAuthState("logout")
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
     return true;
   }
 
-  if (message.type === "AUTH_PAGE_STATE") {
-    saveAuthFromPage(message.auth ?? message)
-      .then((ok) => sendResponse({ ok }))
+  // 登录页经 auth-content.js 转发过来的账号消息（见上方 PKCE 流程说明）
+  // 页面先问扩展当前登录的是谁：同一个用户就不必再推送授权码（避免每次打开页面都换一个新会话）
+  if (message.type === "VOX_AUTH_GET_USER") {
+    readAuthState()
+      .then((state) => sendResponse(publicAuthState(state)))
+      .catch((error) => sendResponse({ loggedIn: false, user: null, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "VOX_AUTH_GET_CHALLENGE") {
+    createPkceChallenge()
+      .then((credential) => sendResponse(credential))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "VOX_AUTH_SUBMIT_CODE") {
+    exchangeCodeForSession(String(message.challenge || ""), String(message.code || ""))
+      .then((state) => sendResponse({ ok: true, ...state }))
+      .catch((error) => sendResponse({ ok: false, error: error.message || String(error), code: error.code || "" }));
+    return true;
+  }
+
+  if (message.type === "VOX_AUTH_LOGOUT") {
+    clearAuthState("page-logout")
+      .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
     return true;
   }
