@@ -108,6 +108,19 @@ CREATE TABLE IF NOT EXISTS usage_events (
 );
 CREATE INDEX IF NOT EXISTS usage_events_user_idx ON usage_events (user_id, created_at);
 
+-- 后台操作流水，只追加：后台页面与命令行的每一次写操作（VIP / 封禁 / 重置密码 / 调额度 / 改套餐）各记一行。
+-- admin_id 是管理员用户 id，命令行操作固定为 'cli'；target_user_id 不设外键，用户被删后流水仍保留。
+CREATE TABLE IF NOT EXISTS admin_audit (
+    id             BIGSERIAL PRIMARY KEY,
+    admin_id       TEXT NOT NULL,
+    action         TEXT NOT NULL,
+    target_user_id TEXT NOT NULL DEFAULT '',
+    detail         JSONB NOT NULL DEFAULT '{}',
+    ip             TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS admin_audit_created_idx ON admin_audit (created_at);
+
 INSERT INTO plans (tier, kind, period, limit_value) VALUES
     ('free', 'explain', 'day', 10),
     ('free', 'talk', 'day', 600),

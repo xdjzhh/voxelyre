@@ -183,6 +183,8 @@ dialog { border: 0; border-radius: 14px; padding: 24px; max-width: 440px; width:
 dialog::backdrop { background: rgba(17, 24, 39, .35); }
 dialog h3 { margin: 0 0 10px; font-size: 16px; }
 dialog p { font-size: 13px; color: var(--muted); margin: 0 0 14px; }
+dialog select { display: block; width: 100%; height: 40px; margin-bottom: 12px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; font-size: 14px; color: var(--text); background: #fff; }
+dialog select[hidden] { display: none; }
 
 @media (max-width: 480px) {
   .auth-card { padding: 26px 20px 18px; }

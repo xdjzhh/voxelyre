@@ -263,14 +263,14 @@ func (s *server) createSession(w http.ResponseWriter, r *http.Request, u *user, 
 	if err != nil {
 		return nil, err
 	}
-	setAccessCookie(w, s.cfg, token)
+	setAccessCookie(w, s.cfg, token, s.tokenTTL(u))
 	quotas, err := s.quotaStatus(r.Context(), u)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{
 		"token": token, "refreshToken": sessionID + "." + secret,
-		"expiresIn":     int(s.cfg.accessTTL.Seconds()),
+		"expiresIn":     int(s.tokenTTL(u).Seconds()),
 		"authSessionId": sessionID, "sessionId": sessionID, "deviceId": deviceID,
 		"user": u.public(quotas),
 	}, nil
@@ -402,10 +402,19 @@ type accessClaims struct {
 
 const jwtIssuer = "voxelyre-auth"
 
+// tokenTTL 返回该用户访问令牌的有效期：管理员单独更短（AUTH_ADMIN_ACCESS_TOKEN_TTL），
+// 后台页面遇到 401 会自动刷新一次再重试，所以不影响使用。
+func (s *server) tokenTTL(u *user) time.Duration {
+	if u.role == "admin" && s.cfg.adminAccessTTL > 0 {
+		return s.cfg.adminAccessTTL
+	}
+	return s.cfg.accessTTL
+}
+
 func (s *server) signAccessToken(u *user, sessionID string, now time.Time) (string, error) {
 	claims := accessClaims{Tier: u.tier(), RegisteredClaims: jwt.RegisteredClaims{
 		Issuer: jwtIssuer, Subject: u.id, ID: sessionID,
-		IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(s.cfg.accessTTL)),
+		IssuedAt: jwt.NewNumericDate(now), ExpiresAt: jwt.NewNumericDate(now.Add(s.tokenTTL(u))),
 	}}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(s.cfg.jwtSecret)
 }
@@ -425,12 +434,10 @@ func cookieName() string { return getenv("AUTH_COOKIE_NAME", "vx_access") }
 
 // bearerToken 依次从 Authorization 头、Cookie、查询参数 access_token 读取令牌。
 // 浏览器的 WebSocket 不能自定义请求头，WS 握手只能走 Cookie 或查询参数。
+// 后台接口前有 nginx basic-auth：Authorization 可能是浏览器的 Basic 凭据，不是 Bearer 就继续往下找。
 func bearerToken(r *http.Request) string {
-	if value := r.Header.Get("Authorization"); value != "" {
-		if len(value) > 7 && strings.EqualFold(value[:7], "bearer ") {
-			return value[7:]
-		}
-		return ""
+	if value := r.Header.Get("Authorization"); len(value) > 7 && strings.EqualFold(value[:7], "bearer ") {
+		return value[7:]
 	}
 	if cookie, err := r.Cookie(cookieName()); err == nil && cookie.Value != "" {
 		return cookie.Value
@@ -505,10 +512,10 @@ func (s *server) requireAdmin(next userHandler) http.HandlerFunc {
 
 // ---------- Cookie ----------
 
-func setAccessCookie(w http.ResponseWriter, cfg config, token string) {
+func setAccessCookie(w http.ResponseWriter, cfg config, token string, ttl time.Duration) {
 	http.SetCookie(w, &http.Cookie{
 		Name: cookieName(), Value: token, Path: "/", HttpOnly: true,
-		Secure: cfg.cookieSecure, SameSite: http.SameSiteLaxMode, MaxAge: int(cfg.accessTTL.Seconds()),
+		Secure: cfg.cookieSecure, SameSite: http.SameSiteLaxMode, MaxAge: int(ttl.Seconds()),
 	})
 }
 
@@ -680,7 +687,7 @@ func (s *server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
 		return
 	}
-	setAccessCookie(w, s.cfg, token)
+	setAccessCookie(w, s.cfg, token, s.tokenTTL(u))
 	quotas, err := s.quotaStatus(r.Context(), u)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "internal error")
@@ -688,7 +695,7 @@ func (s *server) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"token": token, "refreshToken": sessionID + "." + next,
-		"expiresIn":     int(s.cfg.accessTTL.Seconds()),
+		"expiresIn":     int(s.tokenTTL(u).Seconds()),
 		"authSessionId": sessionID, "sessionId": sessionID, "deviceId": storedDevice,
 		"user": u.public(quotas),
 	})

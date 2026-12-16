@@ -147,6 +147,13 @@ func TestBearerToken(t *testing.T) {
 	if got := bearerToken(r); got != "cookie-token" {
 		t.Fatalf("cookie token = %q", got)
 	}
+	// 后台接口前有 nginx basic-auth：Authorization 是 Basic 凭据时，登录态继续从 Cookie 取
+	r = httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	r.Header.Set("Authorization", "Basic YWRtaW46eA==")
+	r.AddCookie(&http.Cookie{Name: cookieName(), Value: "cookie-token"})
+	if got := bearerToken(r); got != "cookie-token" {
+		t.Fatalf("basic auth header should fall back to cookie token, got %q", got)
+	}
 	if got := bearerToken(httptest.NewRequest(http.MethodGet, "/?access_token=q", nil)); got != "q" {
 		t.Fatalf("query token = %q", got)
 	}
@@ -204,7 +211,7 @@ func testServer(t *testing.T) *server {
 		t.Fatal(err)
 	}
 	// 测试库可能被上一轮测试改过（套餐、封禁、额度），每次从空表和默认套餐开始
-	if _, err := s.pool.Exec(ctx, "TRUNCATE usage_events, leases, quotas, auth_codes, email_codes, auth_sessions, users, plans RESTART IDENTITY"); err != nil {
+	if _, err := s.pool.Exec(ctx, "TRUNCATE usage_events, leases, quotas, auth_codes, email_codes, auth_sessions, admin_audit, users, plans RESTART IDENTITY"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.pool.Exec(ctx, schemaSQL); err != nil {
@@ -682,6 +689,15 @@ func TestAdminAPI(t *testing.T) {
 	if got := items[0].(map[string]any)["tier"]; got != "free" {
 		t.Fatalf("seeded user tier=%v", got)
 	}
+	// 浏览器调后台接口时自带的是 nginx basic-auth 的 Authorization: Basic，登录态只能从访问 Cookie 取
+	basicReq := httptest.NewRequest(http.MethodGet, "/api/admin/users", nil)
+	basicReq.Header.Set("Authorization", "Basic YWRtaW46cHc=")
+	basicReq.AddCookie(&http.Cookie{Name: cookieName(), Value: token})
+	basicRec := httptest.NewRecorder()
+	api.ServeHTTP(basicRec, basicReq)
+	if basicRec.Code != http.StatusOK {
+		t.Fatalf("basic-auth header + cookie status=%d body=%s", basicRec.Code, basicRec.Body.String())
+	}
 
 	// 套餐：改免费用户的场景解析额度后立即生效
 	status, plans, _ := call(t, api, http.MethodGet, "/api/admin/plans", token, nil, nil)
@@ -741,6 +757,133 @@ func TestAdminAPI(t *testing.T) {
 	}
 	if status, login, _ := call(t, api, http.MethodPost, "/api/auth/login", "", nil, map[string]any{"email": plain.email, "password": "newpassword123"}); status != http.StatusForbidden || login["error"] != "banned" {
 		t.Fatalf("banned login status=%d body=%v", status, login)
+	}
+
+	// 调额度：把本期已用量设为绝对值（后台「清零」就是 used=0）；参数不合法返回 400，也不记流水
+	if status, _, _ := call(t, api, http.MethodPost, "/api/admin/users/"+plain.id+"/quota", token, nil, map[string]any{"kind": "explain", "used": -1}); status != http.StatusBadRequest {
+		t.Fatalf("negative used status=%d", status)
+	}
+	status, out, _ = call(t, api, http.MethodPost, "/api/admin/users/"+plain.id+"/quota", token, nil, map[string]any{"kind": "explain", "used": 4})
+	if status != http.StatusOK || out["user"].(map[string]any)["quotas"].(map[string]any)["explain"].(map[string]any)["used"] != float64(4) {
+		t.Fatalf("set quota status=%d body=%v", status, out)
+	}
+	var used int
+	if err := s.pool.QueryRow(ctx, "SELECT used FROM quotas WHERE user_id = $1 AND kind = 'explain'", plain.id).Scan(&used); err != nil || used != 4 {
+		t.Fatalf("quota row not updated: used=%d err=%v", used, err)
+	}
+
+	// 流水：每一次写操作各一条，新的在前；改套餐没有对象用户
+	status, audit, _ := call(t, api, http.MethodGet, "/api/admin/audit", token, nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("audit status=%d", status)
+	}
+	rows := audit["items"].([]any)
+	want := []string{"quota", "password", "ban", "vip", "vip", "vip", "plans"}
+	if len(rows) != len(want) {
+		t.Fatalf("audit rows=%d want %d: %v", len(rows), len(want), rows)
+	}
+	for i, action := range want {
+		item := rows[i].(map[string]any)
+		if item["action"] != action || item["adminEmail"] != admin.email {
+			t.Fatalf("audit row %d=%v, want action %s by %s", i, item, action, admin.email)
+		}
+	}
+	latest := rows[0].(map[string]any)
+	if latest["targetEmail"] != plain.email || latest["detail"].(map[string]any)["used"] != float64(4) {
+		t.Fatalf("latest audit row=%v", latest)
+	}
+	if rows[len(rows)-1].(map[string]any)["targetEmail"] != nil {
+		t.Fatalf("plans audit should have no target user: %v", rows[len(rows)-1])
+	}
+}
+
+// TestCORSMiddleware 覆盖 withMiddleware 的 Origin 判定：同源放行且不发 CORS 头，
+// 白名单（扩展）放行并回显 Origin，其余带 Origin 的 /api/* 请求 403（含预检）。
+func TestCORSMiddleware(t *testing.T) {
+	s := &server{cfg: testConfig()}
+	s.cfg.allowedOrigins = parseOrigins(" chrome-extension://fegabljcfebkmjmdonpcfipabdcbdach/ , https://friend.example")
+	api := s.withMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	do := func(method, path, host string, headers map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, nil)
+		req.Host = host
+		for key, value := range headers {
+			req.Header.Set(key, value)
+		}
+		rec := httptest.NewRecorder()
+		api.ServeHTTP(rec, req)
+		return rec
+	}
+	same := map[string]string{"Origin": "https://voxelyre.com", "X-Forwarded-Proto": "https"}
+	if rec := do(http.MethodGet, "/api/auth/me", "voxelyre.com", same); rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("same-origin should pass without CORS headers: %d %v", rec.Code, rec.Header())
+	}
+	// nginx 的 $host 不带端口：本地 http://localhost:8080 这类带端口的 Origin 也算同源
+	local := map[string]string{"Origin": "http://localhost:8080", "X-Forwarded-Proto": "http"}
+	if rec := do(http.MethodGet, "/api/auth/me", "localhost", local); rec.Code != http.StatusOK {
+		t.Fatalf("same-origin with port should pass: %d", rec.Code)
+	}
+	// 协议不一致（HTTP 页面调 HTTPS 接口）不算同源
+	if rec := do(http.MethodGet, "/api/auth/me", "voxelyre.com", map[string]string{"Origin": "http://voxelyre.com", "X-Forwarded-Proto": "https"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("scheme mismatch should be rejected: %d", rec.Code)
+	}
+	extension := map[string]string{"Origin": "chrome-extension://fegabljcfebkmjmdonpcfipabdcbdach", "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"}
+	if rec := do(http.MethodGet, "/api/auth/me", "voxelyre.com", extension); rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != extension["Origin"] || rec.Header().Get("Access-Control-Allow-Credentials") != "true" {
+		t.Fatalf("whitelisted extension origin should pass with CORS headers: %d %v", rec.Code, rec.Header())
+	}
+	if rec := do(http.MethodOptions, "/api/auth/me", "voxelyre.com", extension); rec.Code != http.StatusNoContent {
+		t.Fatalf("whitelisted preflight should get 204: %d", rec.Code)
+	}
+	for _, origin := range []string{"https://evil.example", "null", "https://voxelyre.com.evil.example"} {
+		if rec := do(http.MethodGet, "/api/auth/me", "voxelyre.com", map[string]string{"Origin": origin, "X-Forwarded-Proto": "https"}); rec.Code != http.StatusForbidden {
+			t.Fatalf("origin %q should be rejected: %d", origin, rec.Code)
+		}
+	}
+	if rec := do(http.MethodOptions, "/api/auth/me", "voxelyre.com", map[string]string{"Origin": "https://evil.example"}); rec.Code != http.StatusForbidden {
+		t.Fatalf("rejected preflight should get 403: %d", rec.Code)
+	}
+	// 不带 Origin 的请求（curl、同源 GET、nginx 子请求）不经 CORS；页面路径也不受限
+	if rec := do(http.MethodGet, "/api/auth/me", "voxelyre.com", nil); rec.Code != http.StatusOK {
+		t.Fatalf("request without Origin should pass: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/login", "voxelyre.com", map[string]string{"Origin": "https://evil.example"}); rec.Code != http.StatusOK {
+		t.Fatalf("non-api path should not be guarded: %d", rec.Code)
+	}
+}
+
+// TestAdminTokenTTL 管理员访问令牌按 AUTH_ADMIN_ACCESS_TOKEN_TTL 单独更短，Cookie MaxAge 同步。
+func TestAdminTokenTTL(t *testing.T) {
+	s := &server{cfg: testConfig()}
+	s.cfg.adminAccessTTL = 10 * time.Minute
+	admin := &user{id: "admin-1", role: "admin"}
+	plain := &user{id: "user-1"}
+	if s.tokenTTL(admin) != 10*time.Minute || s.tokenTTL(plain) != 30*time.Minute {
+		t.Fatalf("unexpected ttl: admin=%v user=%v", s.tokenTTL(admin), s.tokenTTL(plain))
+	}
+	rec := httptest.NewRecorder()
+	setAccessCookie(rec, s.cfg, "token", s.tokenTTL(admin))
+	if cookies := rec.Result().Cookies(); len(cookies) != 1 || cookies[0].MaxAge != 600 {
+		t.Fatalf("cookie max age should follow admin ttl: %+v", cookies)
+	}
+	// 15 分钟前签发的令牌：管理员已过期，普通用户仍有效
+	issued := time.Now().Add(-15 * time.Minute)
+	adminToken, err := s.signAccessToken(admin, "session-1", issued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.parseAccessToken(adminToken); err == nil {
+		t.Fatal("admin token should expire after 10 minutes")
+	}
+	userToken, err := s.signAccessToken(plain, "session-1", issued)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.parseAccessToken(userToken); err != nil {
+		t.Fatalf("user token should still be valid: %v", err)
+	}
+	// 未配置时回退到普通 TTL
+	s.cfg.adminAccessTTL = 0
+	if s.tokenTTL(admin) != 30*time.Minute {
+		t.Fatalf("zero admin ttl should fall back to access ttl: %v", s.tokenTTL(admin))
 	}
 }
 

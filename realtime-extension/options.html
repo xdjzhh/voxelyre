@@ -14,7 +14,15 @@
       <span class="brand-name">听与说Voxelyre</span>
       <span id="appVersion" class="brand-version"></span>
     </div>
-    <span class="topbar-note">所有设置与收藏仅保存在本机</span>
+    <!-- 右上角常驻：个人中心入口始终显示；未登录显示“登录”，已登录显示头像首字母 + “退出登录” -->
+    <div class="topbar-account">
+      <button id="topAccount" class="ghost-button topbar-account-button" type="button" title="个人中心">
+        <span id="topAccountAvatar" class="topbar-avatar" hidden></span>
+        <span>个人中心</span>
+      </button>
+      <button id="topLogin" class="primary-button topbar-login" type="button" hidden>登录</button>
+      <button id="topLogout" class="ghost-button" type="button" hidden>退出登录</button>
+    </div>
   </header>
 
   <div class="layout">

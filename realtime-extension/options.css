@@ -11,13 +11,17 @@ button, input, select { font: inherit; }
 button { border: 0; cursor: pointer; }
 code { color: #8b6900; }
 
-/* 顶栏：品牌 + 版本 */
+/* 顶栏：品牌 + 版本 | 右侧常驻的个人中心入口 + 按登录态切换的 登录 / 退出登录 */
 .topbar { position: sticky; z-index: 10; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 24px; border-bottom: 1px solid rgba(214,231,248,.94); background: rgba(255,255,255,.74); backdrop-filter: blur(10px); }
 .brand { display: flex; align-items: center; gap: 12px; }
 .brand-logo { width: 46px; height: 46px; border-radius: 12px; }
 .brand-name { color: #222222; font-size: 24px; font-weight: 700; letter-spacing: -.012em; }
 .brand-version { color: #999999; font-size: 14px; }
-.topbar-note { color: #7d95ae; font-size: 14px; }
+.topbar-account { display: flex; align-items: center; gap: 8px; }
+.topbar-account-button { display: inline-flex; align-items: center; gap: 8px; }
+.topbar-account .primary-button { height: 38px; }
+.topbar-avatar { display: flex; flex: none; align-items: center; justify-content: center; width: 22px; height: 22px; color: #ffffff; border-radius: 50%; background: linear-gradient(135deg, #4f86c4 0%, #76a9dc 100%); font-size: 12px; font-weight: 700; }
+.topbar-avatar[hidden] { display: none; }
 
 /* 左侧导航 + 右侧内容：导航的每一项对应一张卡片，同一时间只显示一张 */
 .layout { display: grid; grid-template-columns: 224px minmax(0, 1fr); gap: 28px; align-items: start; max-width: 1040px; margin: 0 auto; padding: 24px 22px; }

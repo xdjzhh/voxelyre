@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,11 +37,13 @@ type config struct {
 	host, port            string
 	jwtSecret             []byte
 	accessTTL, refreshTTL time.Duration
+	adminAccessTTL        time.Duration // 管理员访问令牌有效期（后台页面 401 时会自动刷新）
 	cookieSecure          bool
 	leaseSeconds          int
 	leaseGrace            int
 	nodes                 map[string]nodeSecret
 	location              *time.Location
+	allowedOrigins       []string // CORS 白名单（扩展的 chrome-extension://<id>），同源请求不需要
 	adminEmail, adminPwd  string
 	bootstrapVIPDays      int
 	ses                   *sesConfig // 腾讯云 SES；nil = 未启用邮件，注册不要求验证码
@@ -109,6 +113,18 @@ func parseNodes(raw string) map[string]nodeSecret {
 	return nodes
 }
 
+// parseOrigins 解析 AUTH_ALLOWED_ORIGINS：逗号分隔的完整 origin（scheme://host[:port]，不带路径）。
+func parseOrigins(raw string) []string {
+	var origins []string
+	for _, item := range strings.Split(raw, ",") {
+		item = strings.TrimRight(strings.TrimSpace(item), "/")
+		if item != "" {
+			origins = append(origins, item)
+		}
+	}
+	return origins
+}
+
 func loadConfig() config {
 	loadDotEnv(".env")
 	if executable, err := os.Executable(); err == nil {
@@ -135,12 +151,14 @@ func loadConfig() config {
 		host: getenv("AUTH_HOST", "127.0.0.1"), port: getenv("AUTH_PORT", "8090"),
 		jwtSecret:        []byte(secret),
 		accessTTL:        loadDuration("AUTH_ACCESS_TOKEN_TTL", 30*time.Minute),
+		adminAccessTTL:   loadDuration("AUTH_ADMIN_ACCESS_TOKEN_TTL", 10*time.Minute),
 		refreshTTL:       loadDuration("AUTH_REFRESH_TOKEN_TTL", 30*24*time.Hour),
 		cookieSecure:     getenv("AUTH_COOKIE_SECURE", "false") == "true",
 		leaseSeconds:     leaseSeconds,
 		leaseGrace:       leaseGrace,
 		nodes:            parseNodes(getenv("AUTH_NODES", "")),
 		location:         location,
+		allowedOrigins:   parseOrigins(getenv("AUTH_ALLOWED_ORIGINS", "")),
 		adminEmail:       strings.ToLower(strings.TrimSpace(getenv("AUTH_BOOTSTRAP_ADMIN_EMAIL", ""))),
 		adminPwd:         os.Getenv("AUTH_BOOTSTRAP_ADMIN_PASSWORD"),
 		bootstrapVIPDays: vipDays,
@@ -195,6 +213,10 @@ func (s *server) requireNode(next nodeHandler) http.HandlerFunc {
 }
 
 func main() {
+	// 子命令 admin：不监听端口的命令行后台（docker compose exec auth /app/voxelyre-auth admin ...）
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		os.Exit(runAdminCLI(os.Args[2:]))
+	}
 	cfg := loadConfig()
 	s, err := newServer(context.Background(), cfg)
 	if err != nil {
@@ -260,8 +282,10 @@ func (s *server) routes() *http.ServeMux {
 	mux.HandleFunc("POST /api/admin/users/{id}/vip", s.requireAdmin(s.handleAdminVIP))
 	mux.HandleFunc("POST /api/admin/users/{id}/ban", s.requireAdmin(s.handleAdminBan))
 	mux.HandleFunc("POST /api/admin/users/{id}/password", s.requireAdmin(s.handleAdminPassword))
+	mux.HandleFunc("POST /api/admin/users/{id}/quota", s.requireAdmin(s.handleAdminQuota))
 	mux.HandleFunc("GET /api/admin/plans", s.requireAdmin(s.handleAdminPlansGet))
 	mux.HandleFunc("PUT /api/admin/plans", s.requireAdmin(s.handleAdminPlansPut))
+	mux.HandleFunc("GET /api/admin/audit", s.requireAdmin(s.handleAdminAudit))
 	// 内部接口：只能从 nginx（同机）和 B/C（内网）访问，禁止经 nginx 对外发布
 	mux.HandleFunc("/internal/check", s.handleInternalCheck)
 	mux.HandleFunc("POST /internal/reserve", s.requireNode(s.handleReserve))
@@ -273,15 +297,26 @@ func (s *server) routes() *http.ServeMux {
 	return mux
 }
 
-// withMiddleware 统一处理 CORS 预检、请求体大小和 panic 恢复。
+// withMiddleware 统一处理 CORS、请求体大小和 panic 恢复。
+// /api/* 只对可信 Origin 放行：同源（协议 + 主机与 nginx 覆盖写入的 Host / X-Forwarded-Proto 一致），
+// 或 AUTH_ALLOWED_ORIGINS 白名单里的 origin（扩展的 chrome-extension://<id>）；其余带 Origin 的请求一律 403。
+// 不带 Origin 的请求（curl、同源 GET、nginx 子请求、B/C 节点）不经 CORS，直接放行。
 func (s *server) withMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" && strings.HasPrefix(r.URL.Path, "/api/") {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Vary", "Origin")
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			crossOrigin := s.crossOriginAllowed(origin)
+			if !crossOrigin && !s.sameOrigin(r, origin) {
+				log.Printf("[AUTH_CORS] rejected origin=%q path=%s ip=%s", origin, r.URL.Path, clientIP(r))
+				writeError(w, http.StatusForbidden, "origin_not_allowed", "origin not allowed")
+				return
+			}
+			if crossOrigin {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Vary", "Origin")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
+			}
 			if r.Method == http.MethodOptions {
 				w.WriteHeader(http.StatusNoContent)
 				return
@@ -297,6 +332,34 @@ func (s *server) withMiddleware(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+// crossOriginAllowed 判断 origin 是否在白名单里（扩展 ID 由 manifest.key 固定，不会漂移）。
+func (s *server) crossOriginAllowed(origin string) bool {
+	for _, allowed := range s.cfg.allowedOrigins {
+		if strings.EqualFold(allowed, origin) {
+			return true
+		}
+	}
+	return false
+}
+
+// sameOrigin 判断浏览器发来的 Origin 是否就是站点自己：协议与 nginx 写入的 X-Forwarded-Proto 一致，
+// 主机与 Host 头一致（nginx 的 $host 不带端口，所以只比主机名）。
+func (s *server) sameOrigin(r *http.Request, origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return false
+	}
+	proto := strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))
+	if proto == "" {
+		proto = "http"
+	}
+	host := r.Host
+	if hostname, _, err := net.SplitHostPort(host); err == nil {
+		host = hostname
+	}
+	return strings.EqualFold(u.Scheme, proto) && strings.EqualFold(u.Hostname(), host)
 }
 
 func openPool(ctx context.Context) (*pgxpool.Pool, error) {

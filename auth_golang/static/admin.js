@@ -38,10 +38,13 @@
     localStorage.removeItem(AUTH_KEY);
   }
 
+  // 后台接口（/api/admin/*）前有 nginx basic-auth：请求一旦自带 Authorization 头，浏览器就不会附上缓存的
+  // basic-auth 凭据，nginx 回 401 并反复弹密码框。所以这类请求不发 Authorization，登录态由访问 Cookie
+  // （vx_access，HttpOnly）带给 auth；其他接口照旧用 Bearer 头。
   async function api(path, options = {}) {
     const auth = readAuth();
     const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
-    if (options.auth !== false && auth?.token) headers.Authorization = `Bearer ${auth.token}`;
+    if (options.auth !== false && auth?.token && !path.startsWith("/api/admin/")) headers.Authorization = `Bearer ${auth.token}`;
     try {
       const response = await fetch(path, {
         method: options.method || "GET",
@@ -61,7 +64,18 @@
     }
   }
 
-  async function refreshOnce() {
+  // refresh token 是一次性轮换的：并发 401 必须共用同一次刷新，否则后到的刷新会失败并把会话吊销。
+  let refreshing = null;
+  function refreshOnce() {
+    if (!refreshing) {
+      refreshing = doRefresh().finally(() => {
+        refreshing = null;
+      });
+    }
+    return refreshing;
+  }
+
+  async function doRefresh() {
     const auth = readAuth();
     if (!auth?.refreshToken) return { status: 401, data: null };
     const res = await api("/api/auth/refresh", {
@@ -119,16 +133,25 @@
 
   // ---------- 弹窗 ----------
 
-  // ask 弹出一个带单行输入的对话框：确定返回输入值（字符串），取消或按 Esc 返回 null。
-  function ask({ title, body, placeholder = "", type = "text", value = "" }) {
+  // openDialog 弹出带单行输入（可选下拉）的对话框：确定返回 { value, choice }，取消或按 Esc 返回 null。
+  // choice 是下拉选项的 value；没有下拉时为 undefined。
+  function openDialog({ title, body, placeholder = "", type = "text", value = "", select = null }) {
     return new Promise((resolve) => {
       const dialog = $("#action-dialog");
       const input = $("#action-input");
+      const selectEl = $("#action-select");
       $("#action-title").textContent = title;
       $("#action-body").textContent = body;
       input.type = type;
       input.placeholder = placeholder;
       input.value = value;
+      if (select) {
+        selectEl.innerHTML = select.map((option) => `<option value="${escapeHTML(option.value)}">${escapeHTML(option.label)}</option>`).join("");
+        selectEl.hidden = false;
+      } else {
+        selectEl.innerHTML = "";
+        selectEl.hidden = true;
+      }
       let settled = false;
       const finish = (result) => {
         if (settled) return;
@@ -139,7 +162,7 @@
         if (dialog.open) dialog.close();
         resolve(result);
       };
-      const onOk = () => finish(input.value.trim());
+      const onOk = () => finish({ value: input.value.trim(), choice: select ? selectEl.value : undefined });
       const onCancel = () => finish(null);
       const onClose = () => finish(null);
       $("#action-ok").addEventListener("click", onOk);
@@ -155,6 +178,11 @@
       input.focus();
       input.select();
     });
+  }
+
+  // ask 是只需要一个输入框的场景：确定返回输入值（字符串），取消返回 null。
+  function ask(options) {
+    return openDialog(options).then((result) => (result ? result.value : null));
   }
 
   // ---------- 套餐 ----------
@@ -208,6 +236,7 @@
     state.plans = res.data.plans || plans;
     renderPlans();
     flash("套餐已保存，立即对新请求生效");
+    await loadAudit();
   }
 
   // ---------- 用户 ----------
@@ -252,6 +281,7 @@
             <button class="btn btn-ghost btn-sm" type="button" data-action="vip" data-id="${escapeHTML(u.id)}">VIP</button>
             <button class="btn ${u.banned ? "btn-ghost" : "btn-danger"} btn-sm" type="button" data-action="ban" data-id="${escapeHTML(u.id)}" data-banned="${u.banned ? "1" : "0"}">${u.banned ? "解封" : "封禁"}</button>
             <button class="btn btn-ghost btn-sm" type="button" data-action="password" data-id="${escapeHTML(u.id)}">重置密码</button>
+            <button class="btn btn-ghost btn-sm" type="button" data-action="quota" data-id="${escapeHTML(u.id)}">额度</button>
           </div>
         </td>`;
       tbody.appendChild(row);
@@ -266,7 +296,7 @@
     const res = await request(path, { method: "POST", body });
     if (res.status !== 200) return showAlert(res.data?.message || "操作失败");
     flash(successMessage);
-    await loadUsers();
+    await Promise.all([loadUsers(), loadAudit()]);
   }
 
   async function onUserAction(button) {
@@ -301,8 +331,85 @@
         if (password.length < 8 || password.length > 128) return showAlert("密码长度需在 8 到 128 位之间");
         return act(`/api/admin/users/${id}/password`, { password }, "密码已重置，该用户需要重新登录");
       }
+      case "quota": {
+        // 把本期已用量设为绝对值：填 0 或留空就是清零；下一个周期照常归零，不影响套餐本身。
+        const result = await openDialog({
+          title: "调整额度",
+          body: "把该用户本期已用量设为指定值，立即生效；填 0 或留空即清零。",
+          select: [
+            { value: "explain", label: "场景解析（次）" },
+            { value: "talk", label: "AI 实时对话（秒）" },
+          ],
+          placeholder: "本期已用（留空 = 清零）",
+          type: "number",
+          value: "0",
+        });
+        if (result === null) return;
+        const used = result.value === "" ? 0 : Number(result.value);
+        if (!Number.isInteger(used) || used < 0) return showAlert("已用量必须是非负整数");
+        const label = result.choice === "talk" ? "AI 实时对话" : "场景解析";
+        return act(`/api/admin/users/${id}/quota`, { kind: result.choice, used }, `${label}本期已用量已设为 ${used}`);
+      }
       default:
     }
+  }
+
+  // ---------- 最近操作（admin_audit 流水，后台页面与命令行共用） ----------
+
+  const actionNames = { vip: "设置 VIP", password: "重置密码", quota: "调整额度", plans: "修改套餐" };
+  const periodNames = { day: "每天", month: "每月" };
+
+  function actionLabel(item) {
+    if (item.action === "ban") return item.detail?.banned ? "封禁" : "解封";
+    return actionNames[item.action] || item.action;
+  }
+
+  function describeDetail(item) {
+    const detail = item.detail || {};
+    switch (item.action) {
+      case "vip":
+        return detail.expiresAt ? `到期 ${formatTime(detail.expiresAt)}` : "取消 VIP";
+      case "ban":
+        return detail.banned ? `原因：${detail.reason || "未填写"}` : "—";
+      case "password":
+        return "已更换密码并吊销全部会话";
+      case "quota":
+        return `${detail.kind === "talk" ? "AI 实时对话" : "场景解析"}本期已用设为 ${detail.used}`;
+      case "plans":
+        return (detail.plans || [])
+          .map((p) => `${p.tier}/${p.kind} ${periodNames[p.period] || p.period} ${p.limitValue}`)
+          .join("；");
+      default:
+        return JSON.stringify(detail);
+    }
+  }
+
+  async function loadAudit() {
+    const res = await request("/api/admin/audit?limit=50");
+    if (res.status !== 200) return showAlert(res.data?.message || "操作记录加载失败");
+    renderAudit(res.data.items || []);
+  }
+
+  function renderAudit(items) {
+    const tbody = $("#audit");
+    tbody.innerHTML = "";
+    if (items.length === 0) {
+      const row = document.createElement("tr");
+      row.innerHTML = '<td colspan="6" style="text-align:center;color:#6b7280">还没有操作记录</td>';
+      tbody.appendChild(row);
+      return;
+    }
+    items.forEach((item) => {
+      const row = document.createElement("tr");
+      row.innerHTML = `
+        <td style="white-space:nowrap">${formatTime(item.createdAt)}</td>
+        <td>${escapeHTML(item.adminEmail || item.adminId)}</td>
+        <td>${escapeHTML(actionLabel(item))}</td>
+        <td>${escapeHTML(item.targetEmail || "—")}</td>
+        <td>${escapeHTML(describeDetail(item))}</td>
+        <td>${escapeHTML(item.ip || "—")}</td>`;
+      tbody.appendChild(row);
+    });
   }
 
   // ---------- 启动 ----------
@@ -331,6 +438,7 @@
     $("#whoami").textContent = `${user.email}`;
     await loadPlans();
     await loadUsers();
+    await loadAudit();
   }
 
   function wire() {

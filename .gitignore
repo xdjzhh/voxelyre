@@ -12,6 +12,8 @@ __pycache__/
 *.env.local
 # 手工记录的账号/AccessKey 明文（阿里云 RAM、管理员密码），绝不进 git
 nginx/Access
+# 后台 basic-auth 的密码哈希文件（/admin 与 /api/admin/），服务器本地生成，不进 git
+nginx/.htpasswd
 
 # TLS certificates and acme.sh account state (nginx/certs, nginx/acme hold private keys)
 nginx/certs/

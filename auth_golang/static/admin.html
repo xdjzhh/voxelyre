@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>后台管理 · 听与说 Voxelyre</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v=7">
 </head>
 <body class="admin-page">
   <div class="admin-wrap">
@@ -50,11 +50,23 @@
         <button class="btn btn-ghost btn-sm" id="next" type="button">下一页</button>
       </div>
     </section>
+
+    <section class="panel">
+      <h2>最近操作</h2>
+      <div class="hint" style="margin:-6px 0 10px">后台页面与命令行的每一次写操作都会记录在这里（含命令行 <code>admin ...</code>）。</div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>时间</th><th>操作人</th><th>动作</th><th>对象</th><th>详情</th><th>IP</th></tr></thead>
+          <tbody id="audit"></tbody>
+        </table>
+      </div>
+    </section>
   </div>
 
   <dialog id="action-dialog">
     <h3 id="action-title"></h3>
     <p id="action-body"></p>
+    <select id="action-select" hidden></select>
     <label class="field" style="margin-bottom:12px"><input id="action-input" type="text" placeholder=""></label>
     <div class="row-actions">
       <button class="btn btn-primary btn-sm" id="action-ok" type="button">确定</button>
@@ -62,6 +74,6 @@
     </div>
   </dialog>
 
-  <script src="/static/admin.js"></script>
+  <script src="/static/admin.js?v=8"></script>
 </body>
 </html>

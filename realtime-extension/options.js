@@ -39,6 +39,8 @@ document.querySelectorAll(".nav-item").forEach((item) => {
   });
 });
 $("openReview").addEventListener("click", () => showPanel("section-review"));
+// 顶栏常驻的“个人中心”按钮：无论当前在哪张卡片，点击都切到个人中心
+$("topAccount").addEventListener("click", () => showPanel("section-account"));
 
 // ---------- 字幕识别 ----------
 chrome.storage.local.get({ rtMode: null, asrUrl: globalThis.VOXELYRE_ASR_WS }).then(({ rtMode, asrUrl }) => {
@@ -476,6 +478,12 @@ function renderAccount(state) {
   const user = state?.loggedIn ? state.user : null;
   $("accountSignedIn").hidden = !user;
   $("accountSignedOut").hidden = Boolean(user);
+  // 顶栏常驻按钮：未登录显示“登录”，已登录显示头像首字母 + “退出登录”
+  $("topLogin").hidden = Boolean(user);
+  $("topLogout").hidden = !user;
+  const topAvatar = $("topAccountAvatar");
+  topAvatar.hidden = !user;
+  topAvatar.textContent = user ? (user.displayName || user.email || user.username || "用户").trim().charAt(0).toUpperCase() : "";
   if (!user) return;
   const name = user.displayName || user.email || user.username || "用户";
   const vip = user.tier === "vip";
@@ -500,10 +508,23 @@ async function refreshAccount() {
   renderAccount(state);
 }
 
-$("accountLogin").addEventListener("click", async () => {
+// 登录 / 退出：个人中心面板里的按钮与顶栏常驻按钮共用同一套流程
+async function openLogin() {
   const res = await chrome.runtime.sendMessage({ type: "AUTH_OPEN_LOGIN" }).catch(() => null);
   showStatus("accountStatus", res?.ok ? "已打开登录页，登录成功后会自动回到这里。" : `打开登录页失败：${res?.error || "后台无响应"}`, Boolean(res?.ok));
-});
+}
+
+async function logoutAccount() {
+  const buttons = [$("accountLogout"), $("topLogout")];
+  buttons.forEach((button) => { button.disabled = true; });
+  const res = await chrome.runtime.sendMessage({ type: "AUTH_LOGOUT" }).catch(() => null);
+  buttons.forEach((button) => { button.disabled = false; });
+  showStatus("accountStatus", res?.ok ? "已退出登录" : `退出失败：${res?.error || "后台无响应"}`, Boolean(res?.ok));
+  await refreshAccount();
+}
+
+$("accountLogin").addEventListener("click", openLogin);
+$("topLogin").addEventListener("click", openLogin);
 
 $("accountOpenWeb").addEventListener("click", () => {
   chrome.runtime.sendMessage({ type: "AUTH_OPEN_LOGIN" }).catch(() => {});
@@ -517,14 +538,8 @@ $("accountSync").addEventListener("click", async () => {
   renderAccount(state);
 });
 
-$("accountLogout").addEventListener("click", async () => {
-  const button = $("accountLogout");
-  button.disabled = true;
-  const res = await chrome.runtime.sendMessage({ type: "AUTH_LOGOUT" }).catch(() => null);
-  button.disabled = false;
-  showStatus("accountStatus", res?.ok ? "已退出登录" : `退出失败：${res?.error || "后台无响应"}`, Boolean(res?.ok));
-  await refreshAccount();
-});
+$("accountLogout").addEventListener("click", logoutAccount);
+$("topLogout").addEventListener("click", logoutAccount);
 
 // ---------- 初始化与联动 ----------
 chrome.storage.onChanged.addListener((changes, area) => {

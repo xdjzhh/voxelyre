@@ -26,6 +26,8 @@ services:
       - ./conf.d/default.conf:/etc/nginx/sites/default.conf:ro
       - ./conf.d/dev-http.conf:/etc/nginx/sites/dev-http.conf:ro
       - ./conf.d/locations.conf:/etc/nginx/locations.conf:ro
+      # 后台 basic-auth 的密码文件（不进 git；本地开发也需要有一份，否则 /admin 会 500）
+      - ./.htpasswd:/etc/nginx/.htpasswd:ro
       - ./certs:/etc/nginx/certs:ro
       - ./logs:/var/log/nginx
     restart: unless-stopped
