@@ -526,6 +526,7 @@ type credentials struct {
 	Password    string `json:"password"`
 	DisplayName string `json:"displayName"`
 	DeviceID    string `json:"deviceId"`
+	Code        string `json:"code"` // 邮箱验证码；仅在启用了邮件服务时必填
 }
 
 func (s *server) handleRegister(w http.ResponseWriter, r *http.Request) {
@@ -553,6 +554,11 @@ func (s *server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 	if name == "" {
 		name = strings.SplitN(email, "@", 2)[0]
+	}
+	// 启用了邮件服务时注册必须带邮箱验证码；校验通过即作废（只能用一次）
+	if s.mailer != nil && !s.consumeEmailCode(r.Context(), email, "register", in.Code) {
+		writeError(w, http.StatusBadRequest, "invalid_code", emailCodeInvalid)
+		return
 	}
 	hash, err := s.limitedHash(in.Password)
 	if err != nil {

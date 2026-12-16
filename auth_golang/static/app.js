@@ -279,6 +279,98 @@
     });
   }
 
+  // wireCodeButton 给“获取验证码”按钮挂上发送与倒计时。服务端的 60 秒冷却按邮箱计，
+  // 所以邮箱一改就解除倒计时；429 时按服务端给的 retryAfter 继续倒计时。
+  function wireCodeButton(button, emailInput, purpose) {
+    if (!button || !emailInput) return;
+    let timer = null;
+    let left = 0;
+    const stop = (label) => {
+      clearInterval(timer);
+      timer = null;
+      left = 0;
+      button.disabled = false;
+      button.textContent = label;
+    };
+    const start = (seconds) => {
+      clearInterval(timer);
+      left = seconds;
+      const tick = () => {
+        left -= 1;
+        if (left <= 0) return stop("重新获取");
+        button.textContent = `${left}s 后重发`;
+      };
+      button.disabled = true;
+      tick();
+      timer = setInterval(tick, 1000);
+    };
+    emailInput.addEventListener("input", () => {
+      if (timer) stop("获取验证码");
+    });
+    button.addEventListener("click", async () => {
+      const email = emailInput.value.trim();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showAlert("请输入有效的邮箱地址");
+      button.disabled = true;
+      button.textContent = "发送中…";
+      const res = await api("/api/auth/email-code", { method: "POST", auth: false, body: { email, purpose } });
+      if (res.status === 200) {
+        showAlert(`验证码已发送至 ${email}，10 分钟内有效，请勿泄露给他人。`, "success");
+        return start(res.data?.resendAfter || 60);
+      }
+      button.disabled = false;
+      button.textContent = "获取验证码";
+      showAlert(res.data?.message || (res.status === 0 ? "网络异常，请稍后重试" : "验证码发送失败，请稍后重试"), res.status === 429 ? "warning" : "error");
+      if (res.status === 429) start(res.data?.retryAfter || 60);
+    });
+  }
+
+  // 忘记密码：在同一张卡片里切到重置表单（邮箱验证码 + 新密码），成功后回到登录表单
+  function wireReset() {
+    const loginForm = $("#login-form");
+    const resetForm = $("#reset-form");
+    if (!loginForm || !resetForm) return;
+    const showReset = (reset) => {
+      loginForm.hidden = reset;
+      resetForm.hidden = !reset;
+      $("#login-switch").hidden = reset;
+      $("#login-aux").hidden = reset;
+      $("#reset-switch").hidden = !reset;
+      $(".title").textContent = reset ? "重置密码" : "欢迎回来";
+      $(".subtitle").textContent = reset ? "通过邮箱验证码设置新密码" : "登录后使用场景解析与 AI 实时对话";
+      hideAlert();
+    };
+    $("#forgot").addEventListener("click", (event) => {
+      event.preventDefault();
+      showReset(true);
+    });
+    $("#back-login").addEventListener("click", (event) => {
+      event.preventDefault();
+      showReset(false);
+    });
+    wireCodeButton($("#send-reset-code"), $("#reset-email"), "reset");
+    resetForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const email = $("#reset-email").value.trim();
+      const code = $("#reset-code").value.trim();
+      const password = $("#reset-password").value;
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return showAlert("请输入有效的邮箱地址");
+      if (!/^\d{6}$/.test(code)) return showAlert("请输入 6 位邮箱验证码");
+      if (password.length < 8) return showAlert("密码至少 8 位");
+      if (password !== $("#reset-confirm").value) return showAlert("两次输入的密码不一致");
+      const button = $("#reset-submit");
+      button.dataset.label = "重置密码";
+      busy(button, true, "提交中…");
+      const res = await api("/api/auth/password/reset", { method: "POST", auth: false, body: { email, code, newPassword: password } });
+      busy(button, false);
+      if (res.status !== 200) {
+        return showAlert(res.data?.message || (res.status === 0 ? "网络异常，请稍后重试" : "重置失败，请稍后重试"), "error");
+      }
+      resetForm.reset();
+      showReset(false);
+      showAlert("密码已重置，请使用新密码登录。", "success");
+    });
+  }
+
   function wireLegal() {
     const dialog = $("#legal-dialog");
     if (!dialog) return;
@@ -328,10 +420,6 @@
       saveAuth(res.data);
       showProfile(card, res.data.user, { justLoggedIn: true });
     });
-    $("#forgot")?.addEventListener("click", (event) => {
-      event.preventDefault();
-      showAlert("暂不支持自助找回密码，请联系管理员在后台重置。");
-    });
   }
 
   function wireRegister() {
@@ -339,13 +427,16 @@
     const form = $("#register-form");
     if (!card || !form) return;
     restoreSession(card);
+    wireCodeButton($("#send-code"), $("#email"), "register");
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const displayName = $("#displayName").value.trim();
       const email = $("#email").value.trim();
+      const code = $("#code").value.trim();
       const password = $("#password").value;
       const confirm = $("#confirm").value;
       if (!email) return showAlert("请输入邮箱");
+      if (!/^\d{6}$/.test(code)) return showAlert("请输入 6 位邮箱验证码");
       if (password.length < 8) return showAlert("密码至少 8 位");
       if (password !== confirm) return showAlert("两次输入的密码不一致");
       const button = $("#submit");
@@ -354,7 +445,7 @@
       const res = await api("/api/auth/register", {
         method: "POST",
         auth: false,
-        body: { email, password, displayName, deviceId: deviceId() },
+        body: { email, password, displayName, code, deviceId: deviceId() },
       });
       busy(button, false);
       if (res.status !== 200) {
@@ -370,6 +461,7 @@
     wirePasswordToggle();
     wireLegal();
     wireLogin();
+    wireReset();
     wireRegister();
   });
 })();

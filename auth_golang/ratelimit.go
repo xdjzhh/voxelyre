@@ -85,20 +85,25 @@ func (l *limiter) cleanup() {
 }
 
 // limiters：登录按“IP+邮箱”的失败次数限流；注册按 IP 的尝试次数限流；
-// 刷新令牌与授权码兑换（无需登录态、只凭令牌/授权码的接口）按 IP 限流。
+// 刷新令牌与授权码兑换（无需登录态、只凭令牌/授权码的接口）按 IP 限流；
+// 发验证码 / 重置密码按 IP 限流，另按“用途+邮箱”限制每个邮箱的取码次数。
 type limiters struct {
-	login    *limiter
-	register *limiter
-	refresh  *limiter
-	token    *limiter
+	login         *limiter
+	register      *limiter
+	refresh       *limiter
+	token         *limiter
+	emailCode     *limiter
+	emailCodeMail *limiter
 }
 
 func newLimiters() *limiters {
 	return &limiters{
-		login:    newLimiter("login", 10, 15*time.Minute),
-		register: newLimiter("register", 30, time.Hour),
-		refresh:  newLimiter("refresh", 120, 15*time.Minute),
-		token:    newLimiter("token", 60, 15*time.Minute),
+		login:         newLimiter("login", 10, 15*time.Minute),
+		register:      newLimiter("register", 30, time.Hour),
+		refresh:       newLimiter("refresh", 120, 15*time.Minute),
+		token:         newLimiter("token", 60, 15*time.Minute),
+		emailCode:     newLimiter("emailCode", 30, time.Hour),
+		emailCodeMail: newLimiter("emailCodeMail", 10, time.Hour),
 	}
 }
 
@@ -110,11 +115,15 @@ func (l *limiters) cleanupLoop() {
 		l.register.cleanup()
 		l.refresh.cleanup()
 		l.token.cleanup()
+		l.emailCode.cleanup()
+		l.emailCodeMail.cleanup()
 	}
 }
 
+// tooManyAttempts 返回 429；retryAfter 让前端能直接显示倒计时。
 func (s *server) tooManyAttempts(w http.ResponseWriter, retry int, message string) {
 	log.Printf("[AUTH_LIMIT] %s", message)
-	w.Header().Set("Retry-After", strconv.Itoa(max(retry, 1)))
-	writeError(w, http.StatusTooManyRequests, "too_many_attempts", message)
+	retry = max(retry, 1)
+	w.Header().Set("Retry-After", strconv.Itoa(retry))
+	writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "too_many_attempts", "message": message, "retryAfter": retry})
 }

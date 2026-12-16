@@ -204,7 +204,7 @@ func testServer(t *testing.T) *server {
 		t.Fatal(err)
 	}
 	// 测试库可能被上一轮测试改过（套餐、封禁、额度），每次从空表和默认套餐开始
-	if _, err := s.pool.Exec(ctx, "TRUNCATE usage_events, leases, quotas, auth_codes, auth_sessions, users, plans RESTART IDENTITY"); err != nil {
+	if _, err := s.pool.Exec(ctx, "TRUNCATE usage_events, leases, quotas, auth_codes, email_codes, auth_sessions, users, plans RESTART IDENTITY"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.pool.Exec(ctx, schemaSQL); err != nil {
@@ -741,5 +741,121 @@ func TestAdminAPI(t *testing.T) {
 	}
 	if status, login, _ := call(t, api, http.MethodPost, "/api/auth/login", "", nil, map[string]any{"email": plain.email, "password": "newpassword123"}); status != http.StatusForbidden || login["error"] != "banned" {
 		t.Fatalf("banned login status=%d body=%v", status, login)
+	}
+}
+
+// fakeMailer 把验证码记在内存里，不发真实邮件
+type fakeMailer struct{ codes map[string]string }
+
+func (f *fakeMailer) sendCode(_ context.Context, to, purpose, code string) error {
+	f.codes[purpose+"|"+to] = code
+	return nil
+}
+
+func TestEmailCodeRegisterAndReset(t *testing.T) {
+	s := testServer(t)
+	mailer := &fakeMailer{codes: map[string]string{}}
+	s.mailer = mailer
+	api := s.withMiddleware(s.routes())
+	email := fmt.Sprintf("user-%d@example.com", time.Now().UnixNano())
+	skipCooldown := func() {
+		t.Helper()
+		if _, err := s.pool.Exec(context.Background(), "UPDATE email_codes SET created_at = now() - interval '2 minutes'"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	requestCode := func(mail, purpose string) (int, map[string]any) {
+		t.Helper()
+		status, body, _ := call(t, api, http.MethodPost, "/api/auth/email-code", "", nil, map[string]any{"email": mail, "purpose": purpose})
+		return status, body
+	}
+
+	// 启用邮件后注册必须带验证码
+	if status, body, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": email, "password": "password123"}); status != http.StatusBadRequest || body["error"] != "invalid_code" {
+		t.Fatalf("register without code status=%d body=%v", status, body)
+	}
+	if status, _ := requestCode(email, "login"); status != http.StatusBadRequest {
+		t.Fatalf("invalid purpose status=%d", status)
+	}
+	if status, body := requestCode(email, "register"); status != http.StatusOK || body["resendAfter"] != float64(60) || body["expiresIn"] != float64(600) {
+		t.Fatalf("email-code status=%d body=%v", status, body)
+	}
+	if status, body := requestCode(email, "register"); status != http.StatusTooManyRequests || body["retryAfter"] == nil {
+		t.Fatalf("cooldown status=%d body=%v", status, body)
+	}
+	code := mailer.codes["register|"+email]
+	if len(code) != 6 {
+		t.Fatalf("expected a 6-digit code, got %q", code)
+	}
+	wrong := "000000"
+	if code == wrong {
+		wrong = "111111"
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": email, "password": "password123", "code": wrong}); status != http.StatusBadRequest {
+		t.Fatalf("register with wrong code status=%d", status)
+	}
+	status, reg, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": email, "password": "password123", "code": code})
+	if status != http.StatusOK || reg["token"] == "" {
+		t.Fatalf("register with code status=%d body=%v", status, reg)
+	}
+	// 验证码只能用一次
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": email, "password": "password123", "code": code}); status != http.StatusBadRequest {
+		t.Fatalf("reused code status=%d", status)
+	}
+	// 已注册邮箱再取注册验证码：同样返回成功，但不发信
+	skipCooldown()
+	if status, _ := requestCode(email, "register"); status != http.StatusOK {
+		t.Fatalf("existing email email-code status=%d", status)
+	}
+	if newCode, sent := mailer.codes["register|"+email]; !sent || newCode != code {
+		t.Fatal("register code must not be re-sent for an existing email")
+	}
+	// 错 5 次之后即使验证码对了也不行
+	other := fmt.Sprintf("other-%d@example.com", time.Now().UnixNano())
+	if status, _ := requestCode(other, "register"); status != http.StatusOK {
+		t.Fatalf("email-code status=%d", status)
+	}
+	for i := 0; i < 5; i++ {
+		if status, _, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": other, "password": "password123", "code": "999999"}); status != http.StatusBadRequest {
+			t.Fatalf("wrong attempt %d status=%d", i, status)
+		}
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": other, "password": "password123", "code": mailer.codes["register|"+other]}); status != http.StatusBadRequest {
+		t.Fatalf("code must be rejected after 5 wrong attempts, status=%d", status)
+	}
+	// 密码重置：取 reset 验证码 → 改密 → 旧会话失效、旧密码不能登录、新密码可以
+	if status, _ := requestCode(email, "reset"); status != http.StatusOK {
+		t.Fatalf("reset email-code status=%d", status)
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/password/reset", "", nil, map[string]any{"email": email, "code": mailer.codes["reset|"+email], "newPassword": "newpassword123"}); status != http.StatusOK {
+		t.Fatalf("password reset status=%d", status)
+	}
+	if status, _, _ := call(t, api, http.MethodGet, "/api/auth/me", reg["token"].(string), nil, nil); status != http.StatusUnauthorized {
+		t.Fatalf("old access token should be rejected after password reset, status=%d", status)
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/login", "", nil, map[string]any{"email": email, "password": "password123"}); status != http.StatusUnauthorized {
+		t.Fatalf("old password should not work, status=%d", status)
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/login", "", nil, map[string]any{"email": email, "password": "newpassword123"}); status != http.StatusOK {
+		t.Fatalf("new password should work, status=%d", status)
+	}
+	// 未注册邮箱取 reset 验证码：同样返回成功但不发信；重置时报验证码错误而不是“用户不存在”
+	missing := fmt.Sprintf("missing-%d@example.com", time.Now().UnixNano())
+	if status, _ := requestCode(missing, "reset"); status != http.StatusOK {
+		t.Fatalf("missing email email-code status=%d", status)
+	}
+	if _, sent := mailer.codes["reset|"+missing]; sent {
+		t.Fatal("reset code must not be sent for a missing email")
+	}
+	if status, body, _ := call(t, api, http.MethodPost, "/api/auth/password/reset", "", nil, map[string]any{"email": missing, "code": "123456", "newPassword": "newpassword123"}); status != http.StatusBadRequest || body["error"] != "invalid_code" {
+		t.Fatalf("reset for missing email status=%d body=%v", status, body)
+	}
+	// 未启用邮件时：验证码接口 503，注册不需要验证码
+	s.mailer = nil
+	if status, body, _ := call(t, api, http.MethodPost, "/api/auth/email-code", "", nil, map[string]any{"email": other, "purpose": "register"}); status != http.StatusServiceUnavailable || body["error"] != "email_unavailable" {
+		t.Fatalf("email-code without mailer status=%d body=%v", status, body)
+	}
+	if status, _, _ := call(t, api, http.MethodPost, "/api/auth/register", "", nil, map[string]any{"email": other, "password": "password123"}); status != http.StatusOK {
+		t.Fatalf("register without mailer status=%d", status)
 	}
 }

@@ -42,6 +42,7 @@ type config struct {
 	location              *time.Location
 	adminEmail, adminPwd  string
 	bootstrapVIPDays      int
+	ses                   *sesConfig // 腾讯云 SES；nil = 未启用邮件，注册不要求验证码
 }
 
 func getenv(name, fallback string) string {
@@ -143,7 +144,30 @@ func loadConfig() config {
 		adminEmail:       strings.ToLower(strings.TrimSpace(getenv("AUTH_BOOTSTRAP_ADMIN_EMAIL", ""))),
 		adminPwd:         os.Getenv("AUTH_BOOTSTRAP_ADMIN_PASSWORD"),
 		bootstrapVIPDays: vipDays,
+		ses:              loadSES(),
 	}
+}
+
+// loadSES 读取腾讯云 SES 配置；SecretId / SecretKey 任一为空视为未启用邮件
+// （验证码接口返回 503，注册不要求验证码——本地 / 测试环境就是这样）。
+func loadSES() *sesConfig {
+	cfg := &sesConfig{
+		secretID: getenv("TENCENT_SES_SECRET_ID", ""), secretKey: getenv("TENCENT_SES_SECRET_KEY", ""),
+		// 区域 ID 是腾讯云的写法 ap-hongkong（不是 ap-hong-kong，否则 SendEmail 报 X-TC-Region 取值错误）
+		region: getenv("TENCENT_SES_REGION", "ap-hongkong"), from: getenv("TENCENT_SES_FROM", "no-reply@mail.voxelyre.com"),
+		templateID: 244378,
+	}
+	if cfg.secretID == "" || cfg.secretKey == "" {
+		return nil
+	}
+	if value := getenv("TENCENT_SES_TEMPLATE_ID", ""); value != "" {
+		id, err := strconv.ParseUint(value, 10, 64)
+		if err != nil || id == 0 {
+			log.Fatalf("[AUTH_CONFIG] invalid TENCENT_SES_TEMPLATE_ID=%q", value)
+		}
+		cfg.templateID = id
+	}
+	return cfg
 }
 
 type server struct {
@@ -151,6 +175,7 @@ type server struct {
 	pool   *pgxpool.Pool
 	limits *limiters
 	hashes chan struct{}
+	mailer codeMailer // nil = 邮件未启用
 }
 
 type nodeHandler func(w http.ResponseWriter, r *http.Request, node string)
@@ -184,6 +209,11 @@ func main() {
 	if len(cfg.nodes) == 0 {
 		log.Printf("[AUTH_CONFIG] WARNING: AUTH_NODES is empty, /internal/reserve|renew|release|leases will reject every call")
 	}
+	if s.mailer != nil {
+		log.Printf("[AUTH_MAIL] tencent ses enabled region=%s from=%s template=%d", cfg.ses.region, cfg.ses.from, cfg.ses.templateID)
+	} else {
+		log.Printf("[AUTH_CONFIG] WARNING: TENCENT_SES_SECRET_ID/KEY not set, email verification disabled (registration does not require a code)")
+	}
 	server := &http.Server{Addr: addr, Handler: s.withMiddleware(s.routes()), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	log.Fatal(server.ListenAndServe())
 }
@@ -195,6 +225,13 @@ func newServer(ctx context.Context, cfg config) (*server, error) {
 		return nil, fmt.Errorf("[AUTH_DB] connect failed: %w", err)
 	}
 	s := &server{cfg: cfg, pool: pool, limits: newLimiters(), hashes: make(chan struct{}, 4)}
+	if cfg.ses != nil {
+		mailer, err := newTencentSES(*cfg.ses)
+		if err != nil {
+			return nil, fmt.Errorf("[AUTH_MAIL] ses client failed: %w", err)
+		}
+		s.mailer = mailer
+	}
 	if err := s.migrate(ctx); err != nil {
 		return nil, fmt.Errorf("[AUTH_DB] migrate failed: %w", err)
 	}
@@ -209,6 +246,8 @@ func (s *server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	// 公开接口：账号与令牌
 	mux.HandleFunc("POST /api/auth/register", s.handleRegister)
+	mux.HandleFunc("POST /api/auth/email-code", s.handleEmailCode)
+	mux.HandleFunc("POST /api/auth/password/reset", s.handlePasswordReset)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/refresh", s.handleRefresh)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
@@ -391,6 +430,10 @@ func (s *server) cleanupAuthRows() {
 		}
 		if _, err := s.pool.Exec(context.Background(), "DELETE FROM auth_sessions WHERE expires_at < now() - interval '7 days'"); err != nil {
 			log.Printf("[AUTH_CLEANUP] auth_sessions: %v", err)
+		}
+		// 验证码行按邮箱+用途 upsert，这里只清掉长期没再取码的邮箱
+		if _, err := s.pool.Exec(context.Background(), "DELETE FROM email_codes WHERE expires_at < now() - interval '7 days'"); err != nil {
+			log.Printf("[AUTH_CLEANUP] email_codes: %v", err)
 		}
 	}
 }

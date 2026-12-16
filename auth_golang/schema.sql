@@ -45,6 +45,21 @@ CREATE TABLE IF NOT EXISTS auth_codes (
 );
 CREATE INDEX IF NOT EXISTS auth_codes_expires_idx ON auth_codes (expires_at);
 
+-- 邮箱验证码（注册 / 重置密码）：每个邮箱 + 用途只保留最新一条，只存 SHA-256；
+-- 10 分钟有效、用一次即作废（used_at）、最多试 5 次（attempts）；created_at 兼作 60 秒重发冷却的依据。
+CREATE TABLE IF NOT EXISTS email_codes (
+    email       TEXT NOT NULL,
+    purpose     TEXT NOT NULL,
+    code_hash   TEXT NOT NULL,
+    ip          TEXT NOT NULL DEFAULT '',
+    attempts    INTEGER NOT NULL DEFAULT 0,
+    expires_at  TIMESTAMPTZ NOT NULL,
+    used_at     TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (email, purpose)
+);
+CREATE INDEX IF NOT EXISTS email_codes_expires_idx ON email_codes (expires_at);
+
 -- 套餐额度：explain 按次数，talk 按秒；period 决定额度的重置周期。
 CREATE TABLE IF NOT EXISTS plans (
     tier        TEXT NOT NULL,
