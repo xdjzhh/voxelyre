@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>隐私政策 · 听与说 Voxelyre</title>
+  <link rel="stylesheet" href="/static/app.css?v=6">
+  <style>
+    body.auth-page { align-items: flex-start; }
+    .policy-card {
+      max-width: 760px;
+      width: 100%;
+      margin: 40px auto 64px;
+      padding: 40px 44px;
+      line-height: 1.75;
+    }
+    .policy-card h1 { margin: 8px 0 4px; }
+    .policy-card h2 { margin: 28px 0 8px; font-size: 1.05rem; }
+    .policy-card p, .policy-card li { font-size: 0.92rem; opacity: 0.9; }
+    .policy-card ul { padding-left: 1.2em; margin: 6px 0; }
+    .policy-card li { margin: 4px 0; }
+    .policy-meta { opacity: 0.65; font-size: 0.85rem; margin-bottom: 8px; }
+    .policy-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+  </style>
+</head>
+<body class="auth-page">
+  <div class="bg" aria-hidden="true"><span class="blob blob-1"></span><span class="blob blob-2"></span><span class="blob blob-3"></span></div>
+
+  <main class="auth-card policy-card">
+    <div class="policy-top">
+      <div class="brand">
+        <span class="brand-logo"><svg viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="9" width="3" height="6" rx="1.5"/><rect x="8" y="5" width="3" height="14" rx="1.5"/><rect x="13" y="7" width="3" height="10" rx="1.5"/><rect x="18" y="10" width="3" height="4" rx="1.5"/></svg></span>
+        <span class="brand-name">听与说 Voxelyre</span>
+      </div>
+      <a href="/login" class="aux">返回登录</a>
+    </div>
+    <h1 class="title">隐私政策</h1>
+    <p class="policy-meta">生效日期：2026 年 12 月 18 日 · 本政策适用于 Voxelyre 网站与 Voxelyre 浏览器扩展</p>
+
+    <h2>一、概述</h2>
+    <p>听与说 Voxelyre（以下简称"本服务"）提供视频实时字幕、场景化语言解析、翻译、生词收藏与 AI 口语陪练功能。我们深知个人信息对你的重要性，本政策说明我们收集哪些信息、如何使用与保护这些信息。除非另有说明，最近一次更新后继续使用本服务即视为接受本政策。</p>
+
+    <h2>二、我们收集的信息</h2>
+    <ul>
+      <li><strong>账号信息</strong>：注册时收集邮箱地址与昵称。密码仅以加盐哈希形式保存，我们无法看到你的明文密码。</li>
+      <li><strong>登录会话</strong>：为保持登录状态与保障安全，记录设备标识、登录来源（网页或扩展）、浏览器 User-Agent、IP 地址以及刷新令牌的哈希值（刷新令牌不保存明文）。</li>
+      <li><strong>邮箱验证码</strong>：注册与找回密码时通过邮件发送验证码。验证码仅以哈希保存，10 分钟内有效且只能使用一次；同时记录 IP 用于防滥用限流。</li>
+      <li><strong>使用额度</strong>：记录场景解析与实时对话的按周期使用次数，用于套餐额度限制。</li>
+      <li><strong>日志</strong>：网站与网关保留访问日志（IP、时间、请求地址）。语音识别网关另有一份诊断日志，用于排查识别延迟与故障，其中会记录识别出的字幕片段（每条不超过 240 字）。这些日志只用于安全排查与故障处理。</li>
+    </ul>
+
+    <h2>三、音频与学习内容</h2>
+    <ul>
+      <li><strong>实时字幕</strong>：开启字幕后，页面音频经加密连接传输到我们的识别网关，由我们自托管的识别引擎流式处理。音频只做实时流式处理，服务器不保存你的音频。部分识别能力可在浏览器本地完成，该模式下音频完全不离开你的设备。</li>
+      <li><strong>AI 口语陪练</strong>：开启实时对话后，你的语音经我们的中继实时转发至阿里云的语音大模型，用于理解与回复。在与视频内容相关的对话中，当前视频的标题以及到当前播放位置为止最近约 4000 字的字幕文本也会一并发送，作为对话的上下文。</li>
+      <li><strong>场景解析</strong>：你选中的文本及其所在句子的上下文会发送到我们的语言服务，由其调用第三方大模型（智谱、硅基流动）生成解析。</li>
+      <li><strong>翻译</strong>：待翻译的文本会发送到我们的语言服务，由其调用第三方大模型（硅基流动）完成翻译。</li>
+      <li><strong>查词与发音</strong>：查词时单词会发送到我们的词典接口和有道词典；单词发音使用有道或百度翻译的发音接口；输入联想与文本朗读使用百度翻译的接口。此时相应的文本会发送至该第三方。</li>
+      <li><strong>生词本与收藏</strong>：完全保存在你的浏览器本地，不会上传到我们的服务器；导出生词本时文件也只写入你自己选择的位置。</li>
+    </ul>
+
+    <h2>四、扩展权限的用途</h2>
+    <ul>
+      <li><strong>tabs / scripting</strong>：用于找到当前的视频标签页、在其中注入字幕与单词卡片脚本，以及在你点击时打开登录或设置页面；不用于读取你的浏览历史。</li>
+      <li><strong>主机访问权限</strong>：访问视频站点（YouTube、Bilibili、TED）以捕获正在播放的音频并显示字幕；访问我们的服务域名以及有道、百度翻译的接口以实现上述功能。</li>
+      <li><strong>storage / offscreen</strong>：本地保存设置、生词本与登录令牌；离屏文档用于音频处理。</li>
+      <li>音频捕获只在你于扩展中点击开启后进行；场景解析与翻译只在你主动点击时发送内容。扩展不会在后台上传你浏览的页面内容。</li>
+    </ul>
+
+    <h2>五、第三方服务</h2>
+    <ul>
+      <li><strong>阿里云（百炼）</strong>：实时对话的语音理解与回复；与视频内容对话时同时接收视频标题与字幕文本。</li>
+      <li><strong>智谱、硅基流动</strong>：场景解析与翻译的大模型推理。</li>
+      <li><strong>腾讯云</strong>：注册与找回密码的验证码邮件发送。</li>
+      <li><strong>有道词典</strong>：单词释义查询与发音。</li>
+      <li><strong>百度翻译</strong>：输入联想与文本朗读。</li>
+    </ul>
+    <p>上述第三方仅在为提供服务所必需的范围内收到相应数据；除此之外我们不会出售、出租或以营销目的向任何第三方提供你的个人信息。本服务不含广告与跨站跟踪。</p>
+
+    <h2>六、信息的使用与保留</h2>
+    <p>我们仅在以下情形使用上述信息：提供与维护服务（登录、额度、功能本身）、保障账号与接口安全（限流、防滥用）、发送你主动请求的验证码邮件。账号信息在账号存续期间保留；邮箱验证码 10 分钟后失效；登录会话在有效期届满或你退出登录后失效。日志与诊断数据仅保留用于安全排查与故障处理所必需的期间，不会用于其他目的。</p>
+
+    <h2>七、你的权利</h2>
+    <ul>
+      <li>随时在扩展中退出登录，删除本机保存的令牌与设置；生词本可通过导出功能自行备份后清除。</li>
+      <li>你可以通过下文联系方式申请导出、更正或删除你的账号及关联数据，我们会在合理期限内处理。</li>
+    </ul>
+
+    <h2>八、安全措施</h2>
+    <p>全站强制 HTTPS；密码与刷新令牌仅存哈希；扩展登录采用一次性授权码（PKCE）兑换会话；业务接口经统一鉴权网关校验。尽管如此，没有任何互联网传输与存储方案能保证绝对安全，请妥善保管你的账号密码。</p>
+
+    <h2>九、未成年人</h2>
+    <p>本服务面向一般用户，不面向未满 14 周岁的儿童进行针对性的个人信息收集。如你未满 14 周岁，请在监护人同意与陪同下使用本服务。</p>
+
+    <h2>十、政策变更</h2>
+    <p>我们可能不时更新本政策，重大变更会在网站公告。更新后继续使用本服务，即表示你已知悉并接受变更后的政策。</p>
+
+    <h2>十一、联系我们</h2>
+    <p>对本政策或个人信息处理有任何疑问、申诉或删除请求，请联系：<strong>support@voxelyre.com</strong>。</p>
+  </main>
+</body>
+</html>

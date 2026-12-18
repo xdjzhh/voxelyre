@@ -11,11 +11,6 @@ const SELECT_ICON_SVGS = {
   local: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"></rect><path d="M8 9h8M8 12h5M8 15h3M9 4V2M15 4V2M9 22v-2M15 22v-2M4 9H2M4 15H2M22 9h-2M22 15h-2"></path></svg>',
   ws: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 14.7 7.2 16.8a3.2 3.2 0 0 1-4.5-4.5l3.1-3.1a3.2 3.2 0 0 1 4.5 0"></path><path d="m14.7 9.3 2.1-2.1a3.2 3.2 0 0 1 4.5 4.5l-3.1 3.1a3.2 3.2 0 0 1-4.5 0"></path><path d="m8.5 15.5 7-7"></path></svg>',
   web: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"></rect><text x="12" y="14.5" text-anchor="middle">CC</text></svg>',
-  none: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"></circle><path d="M8 12h8"></path></svg>',
-  "gpt-4o-mini": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 14 9l6 2-6 2-2 6-2-6-6-2 6-2 2-6Z"></path></svg>',
-  "deepseek-v3": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 18V8l7-4 7 4v10l-7 3-7-3Z"></path><path d="m8 12 4 2 4-2"></path></svg>',
-  qwen3: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18V7a3 3 0 0 1 3-3h6a3 3 0 0 1 3 3v11"></path><path d="M6 15h12M9 9h6"></path></svg>',
-  localTranslate: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h8M9 5v2a8 8 0 0 1-4 7M7 10c1 2 2.5 3.5 5 4.5M14 19l3-8 3 8M15 16h4"></path></svg>',
   "qwen-audio-3.1-realtime-flash": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13V11M8 17V7M12 20V4M16 17V7M20 13v-2"></path></svg>',
 };
 

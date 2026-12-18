@@ -1,10 +1,15 @@
 # frpc（B/C 节点侧）。把本目录复制到每台 B/C 机器，在 .env.production 填好密钥后 docker compose up -d。
 # 规则：
-#   1. remotePort 在所有节点间全局唯一（两台机器不能同时申请 18765）。
+#   1. remotePort 在所有节点间全局唯一（两台机器不能同时申请 18765）。默认值在 .env（FRP_*_REMOTE_PORT），
+#      每个节点在自己的 .env.production 里覆盖成自己的端口，不要手改本文件。
 #   2. 每个节点只保留自己实际运行的 [[proxies]] 段，其余删掉。
 #   3. 云主机 nginx/.env 里对应的 *_BACKENDS 填 frps:<remotePort>。
+#   4. remotePort 必须落在云主机 nginx/frps.toml 的 allowPorts 范围内（18765~18799、18080~18099）。
+#   5. frps 要求代理名全局唯一，所以每台节点在自己的 .env.production 里设 FRP_USER（如 node55），
+#      代理名会变成 node55.asr；它只影响代理名，不影响端口。
 serverAddr = "{{ .Envs.FRP_SERVER_ADDR }}"
 serverPort = 7000
+user = "{{ .Envs.FRP_USER }}"
 
 auth.method = "token"
 auth.token = "{{ .Envs.FRP_TOKEN }}"
@@ -24,18 +29,18 @@ name = "asr"
 type = "tcp"
 localIP = "{{ .Envs.FRP_LOCAL_IP }}"
 localPort = 8765
-remotePort = 18765
+remotePort = {{ .Envs.FRP_ASR_REMOTE_PORT }}
 
 [[proxies]]
 name = "realtime"
 type = "tcp"
 localIP = "{{ .Envs.FRP_LOCAL_IP }}"
 localPort = 8780
-remotePort = 18780
+remotePort = {{ .Envs.FRP_REALTIME_REMOTE_PORT }}
 
 [[proxies]]
 name = "language"
 type = "tcp"
 localIP = "{{ .Envs.FRP_LOCAL_IP }}"
 localPort = 8080
-remotePort = 18080
+remotePort = {{ .Envs.FRP_LANGUAGE_REMOTE_PORT }}

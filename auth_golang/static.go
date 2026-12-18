@@ -28,6 +28,7 @@ func staticHandler() http.Handler {
 	}
 	mux.HandleFunc("GET /login", page("login.html"))
 	mux.HandleFunc("GET /register", page("register.html"))
+	mux.HandleFunc("GET /privacy", page("privacy.html"))
 	mux.HandleFunc("GET /admin", page("admin.html"))
 	mux.Handle("GET /static/", http.StripPrefix("/static/", cacheStatic(http.FileServer(http.FS(sub)))))
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {

@@ -99,8 +99,12 @@ async function refreshFavoritesCount() {
 
 $("pickFavoritesFile").addEventListener("click", async () => {
   try {
-    const handle = await fileSync.pick();
-    showStatus("favoritesStatus", `已选择 ${handle.name}，并写入当前收藏`);
+    const { handle, imported } = await fileSync.pick();
+    showStatus("favoritesStatus", imported > 0
+      ? `已关联 ${handle.name}，并从文件导回 ${imported} 条收藏`
+      : `已选择 ${handle.name}，并写入当前收藏`);
+    await refreshFavoritesCount();
+    await refreshReview();
   } catch (error) {
     if (error?.name !== "AbortError") showStatus("favoritesStatus", `选择文件失败：${error.message}`, false);
   }

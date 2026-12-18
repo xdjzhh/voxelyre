@@ -10,8 +10,9 @@ auth.token = "{{ .Envs.FRP_TOKEN }}"
 # 强制 TLS，frpc 侧必须 transport.tls.enable = true
 transport.tls.force = true
 
-# 只允许 frpc 申请这些 remotePort（见 frp/frpc.toml：asr 18765、realtime 18780、language 18080），防止节点在 A 上开其他端口
+# 只允许 frpc 申请这些 remotePort（见 frp/frpc.toml：asr 1876x、realtime 1878x、language 1808x），防止节点在 A 上开其他端口。
+# 每个节点一组，端口在各节点 frp/.env.production 的 FRP_*_REMOTE_PORT 里分配；加节点时确认端口还在范围内。
 allowPorts = [
   { start = 18765, end = 18799 },
-  { single = 18080 }
+  { start = 18080, end = 18099 }
 ]
