@@ -101,6 +101,29 @@ async function withAccessToken(url) {
   return `${url}${url.includes("?") ? "&" : "?"}access_token=${encodeURIComponent(state.token)}`;
 }
 
+// 访问令牌有效期 30 分钟；WS 握手层的 401 对 WebSocket 不可见（只会 onclose 1006），
+// 所以建连前必须主动检查过期并用 refresh token 换新，否则重连会拿同一个过期令牌无限 401。
+const ACCESS_TOKEN_SKEW_MS = 60 * 1000;
+
+function tokenExpiresAt(token) {
+  try {
+    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
+    return payload.exp ? Number(payload.exp) * 1000 : 0;
+  } catch (_error) {
+    return 0;
+  }
+}
+
+async function ensureAccessTokenFresh() {
+  const state = await currentAuthState();
+  if (!state?.token) return; // 未登录，交给服务端 401 走原有流程
+  const expiresAt = tokenExpiresAt(state.token);
+  if (expiresAt && expiresAt - Date.now() > ACCESS_TOKEN_SKEW_MS) return;
+  // 已过期或不足 60 秒：刷新接口只认 refresh token，不看 access token 是否过期
+  const next = await refreshAuthState(true);
+  if (!next) throw new Error("登录已过期，请到设置页重新登录");
+}
+
 async function writeAuthState(next) {
   const normalized = normalizeAuthState(next);
   if (!normalized) return null;
@@ -601,7 +624,7 @@ function scheduleReconnect() {
     reconnectTimer = null;
     ensureWS(sessionConfig).catch((error) => {
       addLog(`ASR 重连失败: ${error.message || error}`);
-      scheduleReconnect();
+      if (!error.authExpired) scheduleReconnect();
     });
   }, delay);
 }
@@ -633,6 +656,17 @@ async function ensureWS(config = sessionConfig) {
   wsUrl = local ? "内置 Zipformer EN INT8" : await getAsrUrl();
   if (local) await ensureOffscreen();
   if (config !== sessionConfig) throw new Error("ASR 会话已结束");
+  if (!local) {
+    try {
+      await ensureAccessTokenFresh();
+    } catch (error) {
+      // refresh token 也被拒（30 天 / 被重用 / 网页端退出吊销）= 真正登出：停掉会话，不再无限重连
+      await stopAsrSession("auth-expired");
+      broadcast({ type: "ASR_STATUS", state: "error", text: "登录已过期，请到设置页重新登录后再开启字幕" });
+      error.authExpired = true;
+      throw error;
+    }
+  }
   addLog(`连接 ASR: ${wsUrl}`);
   setAsrState("connecting", wsUrl);
   intentionalClose = false;
