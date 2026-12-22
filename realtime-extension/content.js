@@ -57,7 +57,7 @@ let webSubtitlesEnabled = false;   // 开关
 let webCues = null;               // [{start, end, text}]，按 start 升序
 let webRenderedIndex = 0;         // 已渲染到的 cue 下标
 let webWindowEnd = 0;             // 当前网页字幕渲染窗口的排他下标（最多 80 条）
-let webFoundUrl = null;           // 最近劫持到的字幕 URL（未开启时也记录，便于开关即用）
+let webFoundUrl = null;           // 最近劫持到的字幕 URL（未开启/关闭便签时也保留，重开即用；换视频时作废）
 let webLoadedUrl = null;          // 已成功解析并加载的字幕 URL，避免重复抓取
 let webLastHref = location.href;  // SPA 路由变化检测
 let webButtonState = null;        // 当前站点字幕按钮/字幕轨道状态
@@ -2545,10 +2545,17 @@ function resetWebSubtitles() {
   webCues = null;
   webRenderedIndex = 0;
   webWindowEnd = 0;
-  webFoundUrl = null;
   webLoadedUrl = null;
-  webButtonState = null;
   rtList?.querySelectorAll('[data-seg*="-web-"]').forEach((n) => n.remove());
+}
+
+// 换视频（SPA 路由变化）：连最近劫持到的字幕 URL 一起作废，避免把上一个视频的字幕带到新视频。
+// 注意关闭便签/切换方案时不能走这里：播放器对已加载的字幕轨不会重新发请求，
+// 保留 webFoundUrl 才能在重新打开时立即加载（webFoundUrl 注释的"开关即用"）。
+function resetWebSubtitlesForVideoChange() {
+  resetWebSubtitles();
+  webFoundUrl = null;
+  webButtonState = null;
 }
 
 function renderWebWindowAt(anchorIndex, currentTime, clear = true) {
@@ -2573,7 +2580,7 @@ function onSpaNavigate() {
   youtubeEnableTimer = null;
   youtubeEnableAttempts = 0;
   rotateTranscriptSession("spa-navigate");
-  resetWebSubtitles();
+  resetWebSubtitlesForVideoChange();
   if (webSubtitlesEnabled) tryLoadWebSubtitles();
 }
 
