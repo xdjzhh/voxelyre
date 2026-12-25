@@ -12,6 +12,7 @@ const SELECT_ICON_SVGS = {
   ws: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 14.7 7.2 16.8a3.2 3.2 0 0 1-4.5-4.5l3.1-3.1a3.2 3.2 0 0 1 4.5 0"></path><path d="m14.7 9.3 2.1-2.1a3.2 3.2 0 0 1 4.5 4.5l-3.1 3.1a3.2 3.2 0 0 1-4.5 0"></path><path d="m8.5 15.5 7-7"></path></svg>',
   web: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"></rect><text x="12" y="14.5" text-anchor="middle">CC</text></svg>',
   "qwen-audio-3.1-realtime-flash": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13V11M8 17V7M12 20V4M16 17V7M20 13v-2"></path></svg>',
+  "qwen-free": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2Z"></path></svg>',
 };
 
 function getSelectIcon(value) {
@@ -175,8 +176,20 @@ $("btnExtensionToggle").onclick = async () => {
     button.disabled = false;
   }
 };
+// 实时对话模型：这里只改配置（storage 里的 realtimeTalkModel），不触发任何动作。
+// 悬浮窗的对话按钮才是唯一触发入口：读这个配置决定拉豆包还是页面内千问会话。
+const TALK_HINTS = {
+  "qwen-audio-3.1-realtime-flash": "WebSocket 实时语音 · 后端服务连接后可开始",
+  "qwen-free": "千问App语音对话 · 通过悬浮窗「对话」按钮拉起",
+};
+function syncTalkHint(value) {
+  const hint = $("realtimeTalkHint");
+  if (hint) hint.textContent = TALK_HINTS[value] || TALK_HINTS["qwen-free"];
+}
 $('realtimeTalkModel').onchange = () => {
-  chrome.storage.local.set({ realtimeTalkModel: $('realtimeTalkModel').value }).catch(() => {});
+  const value = $('realtimeTalkModel').value;
+  chrome.storage.local.set({ realtimeTalkModel: value }).catch(() => {});
+  syncTalkHint(value);
 };
 $("loginLink").onclick = (event) => {
   event.preventDefault();
@@ -268,12 +281,13 @@ async function refresh() {
   }
 }
 
-chrome.storage.local.get({ realtimeTalkModel: "qwen-audio-3.1-realtime-flash" }).then(({ realtimeTalkModel }) => {
+chrome.storage.local.get({ realtimeTalkModel: "qwen-free" }).then(({ realtimeTalkModel }) => {
   const select = $('realtimeTalkModel');
   if (select && Array.from(select.options).some((option) => option.value === realtimeTalkModel)) {
     select.value = realtimeTalkModel;
     select._syncCustomSelect?.();
   }
+  syncTalkHint(realtimeTalkModel);
 }).catch(() => {});
 
 refresh();

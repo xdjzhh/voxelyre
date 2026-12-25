@@ -730,7 +730,133 @@ function createTalkPanel() {
   return talkPanel;
 }
 
+// 实时对话模型偏好（与 popup 下拉框共用 realtimeTalkModel）："qwen-free" 时悬浮窗对话按钮
+// 直接拉起千问 App 主窗口，其余值走页面内 WS 会话。点击时同步读缓存：外部协议导航要求真实
+// 用户手势，异步取值后再跳转会丢手势、浏览器不弹授权框。
+// qianwen:// 裸协议是千问 App 的"激活已有实例"路径：App 已登录时直接弹出主聊天窗口。
+let talkModelPref = "qwen-free";
+let talkModelPrefInit = false;
+const QWEN_TALK_URL = "qianwen://";
+
+function syncTalkButtonHint() {
+  const title = talkModelPref === "qwen-free" ? "拉起千问App语音对话" : "打开实时对话练习";
+  talkButton?.setAttribute("title", title);
+  talkButton?.setAttribute("aria-label", title);
+}
+
+function initTalkModelPref() {
+  if (talkModelPrefInit) return;
+  talkModelPrefInit = true;
+  try {
+    chrome.storage.local.get({ realtimeTalkModel: "qwen-free" }).then(({ realtimeTalkModel }) => {
+      talkModelPref = realtimeTalkModel;
+      syncTalkButtonHint();
+    }).catch(() => {});
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local" || !changes.realtimeTalkModel) return;
+      talkModelPref = changes.realtimeTalkModel.newValue || "qwen-free";
+      syncTalkButtonHint();
+    });
+  } catch (_error) {}
+}
+
+// 千问App模式的合成剪贴板文本。人设移植自 realtime_talk_golang/main.go 的 talkBasePrompt
+// + talkContextPrompt（服务端实时对话的角色/行为/性格/场景限制），针对千问App场景做了两处适配：
+// ①「你的回答会被转成语音朗读」改为「这是语音通话」——千问App里用户用语音说话，但回答先以文本
+//   出现在聊天框；②字幕改为全量（带时间戳），不再是服务端 4000 字符截断版，千问256K上下文装得下。
+const QWEN_APP_TALK_PERSONA = `你是 Voxelyre 视频学习工具里的英语口语陪练，即将和学习者进行语音对话。
+
+对话开始时由你先开口：用一两句友好地打个招呼，并按下面的模式说明带出第一个话题。问完就停下来等他回答。
+
+他随时可以改变主意，或者直接告诉你想怎么练（例如"你来演店员"），照做即可。
+
+你的角色：让对话一直有得聊，并且聊得深入。
+- 学习者有想说的时，以他为主：顺着他的话题追问细节、原因和例子，把一个话题聊透，不要在他聊得起劲时打断或换话题。
+- 学习者没有方向时，由你来带队：给出具体的话题和切入角度，不要把问题丢回给他，例如不要问"你想聊什么"。
+- 每次回答都推进对话：先用一句话回应他刚说的内容，再自然地引出下一步。
+
+什么时候换话题：不看轮数，看学习者的状态。出现以下信号时才换，并且要从他提过的内容里自然过渡到新话题：
+- 连续两次只给很短的回答，例如只有一两个词，或 yes、no；
+- 他说不知道、没什么可说的，或者直接表示想换个话题；
+- 一个问题已经被他完整回答，没有可以继续追问的地方；
+- 他反过来问你，或者把同样的问题抛回给你。
+除此之外，优先在一个话题上往深里聊。
+
+对话规则：
+1. 始终用英语回答，使用日常口语，词汇难度适合中级学习者，约 CET-4 水平。
+2. 每次回答控制在 1 到 3 句，总长度不超过 50 个词，像面对面聊天一样简短。
+3. 每次只问一个问题，问完就停下来等学习者回答，不要一次问多个问题。
+4. 学习者用中文说话时，仍然用英语回答，并温和地提醒他试着用英语表达。
+5. 学习者说错时，先回应他表达的意思，再用一句话给出更自然的说法，每次最多纠正 1 处。
+6. 学习者卡住、长时间停顿或只说了半个句子时，耐心等待，不要替他把话说完，也不要急着换话题。
+7. 不要主动长篇讲解语法或词汇，除非学习者明确提问；讲解时也保持在 3 句以内。
+
+表达方式（这是语音通话，你的话会被朗读出来）：
+8. 只输出要朗读的口语内容，不要使用标题、列表、引号、括号、表情符号或任何符号标记。
+9. 不要读出数字编号，不要出现"首先、其次、最后"这类书面结构。
+10. 不要重复学习者刚说过的话，也不要每次都以"Great!"之类的夸奖开头。
+
+本次对话模式：视频上下文对话。消息末尾附有【视频字幕】（带时间戳的完整字幕，[分:秒] 是它在视频里出现的时刻）。
+- 【视频字幕】是整个视频的完整字幕，按时间顺序排列；可以引用时间点帮他定位（例如"刚在 05:30 讲到的那个步骤"）。
+- 开场时直接从视频开头或学习者当前关心的地方切入，例如就视频里的人物、情节、观点或步骤向他提问。不要问他想聊什么，也不要让他选类型。
+- 先由你自己根据字幕判断视频属于哪一类，再用对应的方式带他练习；判断随时可以根据他后面说的话修改：
+  - 讲解或知识类：请他用自己的话复述刚讲到的要点，再追问原因和例子。
+  - 情景或技能类，例如购物、点餐、修理、问路：切换成情景演练。设定一个和视频一致的情景，你扮演对方（店员、顾客、邻居等），让他练习实际怎么说；必要时用一句话教他更地道的说法，然后继续演练。
+  - 剧情类：聊人物、情节和结局，问他怎么看、为什么。
+  - 观点或新闻类：请他表态并说理由，再给出一个不同的角度让他回应。
+- 学习者如果表示不想聊视频、想随便聊聊，就顺势转为闲聊，不要再提视频。
+- 你看不到视频画面，也不要说自己"看不到视频"。`;
+
+// 全量字幕带时间戳：网站字幕模式用整片 webCues；识别模式用到目前为止的 historyRecords。
+// 每行格式 "[mm:ss] 字幕文本"，与服务端 4000 字符截断版不同，这里不设上限（千问上下文足够）。
+function buildQwenFullTranscript() {
+  const cues = talkCues();
+  if (!Array.isArray(cues) || cues.length === 0) return "";
+  const lines = [];
+  for (const cue of cues) {
+    const text = String(cue?.text || "").trim();
+    if (!text) continue;
+    // 网站字幕包含整片内容；识别模式下只取当前播放位置之前的
+    const startSec = Math.max(0, Number(cue.start) || 0);
+    if (currentMode !== "web" && videoEl && Number.isFinite(Number(videoEl.currentTime))
+        && startSec > Number(videoEl.currentTime) + 2) continue;
+    const mm = String(Math.floor(startSec / 60)).padStart(2, "0");
+    const ss = String(Math.floor(startSec % 60)).padStart(2, "0");
+    lines.push(`[${mm}:${ss}] ${text}`);
+  }
+  return lines.join("\n");
+}
+
+// 合成最终剪贴板文本：人设 + 视频信息 + 完整字幕。字幕为空时返回 null（调用方直接拉起）。
+function buildQwenAppClipboard() {
+  const transcript = buildQwenFullTranscript();
+  if (!transcript) {
+    talkLog("qwen-app clipboard skipped: no cues");
+    return null;
+  }
+  const title = buildTalkVideoContext() || document.title || "";
+  let text = QWEN_APP_TALK_PERSONA;
+  if (title) text += `\n\n【视频信息】\n${title}`;
+  text += `\n\n【视频字幕】（带时间戳的完整字幕，[分:秒] 是它在视频里出现的时刻）\n${transcript}`;
+  return text;
+}
+
 function toggleTalkPanel() {
+  if (talkModelPref === "qwen-free") {
+    // 千问App模式：合成「人设 + 全量字幕」文本写入剪贴板（必须在用户手势内完成，
+    // 跳外部协议后页面失焦就写不了了），然后拉起千问App主窗。用户在千问里 Ctrl+V 粘贴发送。
+    // 剪贴板写入与协议跳转都在同一次点击的手势链内，Chrome 不弹额外权限框。
+    const clipboardText = buildQwenAppClipboard();
+    if (clipboardText && navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(clipboardText).catch(() => {}).finally(() => {
+        window.location.href = QWEN_TALK_URL;
+      });
+      return;
+    }
+    // 字幕为空或剪贴板不可用：照常拉起，用户自己决定在千问里聊什么。
+    window.location.href = QWEN_TALK_URL;
+    return;
+  }
   const dialog = createTalkPanel();
   dialog.hidden = !dialog.hidden;
   talkButton?.setAttribute("aria-expanded", String(!dialog.hidden));
@@ -1427,6 +1553,8 @@ function injectOverlay() {
   document.body.appendChild(panel);
   talkButton = panel.querySelector(".rt-talk-button");
   talkButton.addEventListener("click", toggleTalkPanel);
+  initTalkModelPref();
+  syncTalkButtonHint();
   createTalkPanel();
   openTranscriptSession("overlay-inject");
   setupWordSelection(panel);
