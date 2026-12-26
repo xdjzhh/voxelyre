@@ -1117,7 +1117,7 @@ function customContentScripts(pattern) {
 async function syncCustomSiteScripts() {
   const { [CUSTOM_SITES_KEY]: stored = [] } = await chrome.storage.local.get(CUSTOM_SITES_KEY);
   // 已成为内置网站的条目（例如先手动添加、后来被写进 manifest）不再重复注册，避免脚本注入两次
-  const BUILTIN_ROOTS = ["youtube.com", "bilibili.com", "ted.com"];
+  const BUILTIN_ROOTS = ["youtube.com", "bilibili.com", "douyin.com", "ted.com"];
   const isBuiltin = (site) => BUILTIN_ROOTS.some((root) => site.host === root || String(site.host || "").endsWith(`.${root}`));
   const sites = (Array.isArray(stored) ? stored : []).filter((site) => typeof site?.pattern === "string" && !isBuiltin(site));
   const wanted = new Map(sites.flatMap((site) => customContentScripts(site.pattern)).map((script) => [script.id, script]));

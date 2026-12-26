@@ -36,6 +36,7 @@
     "https://www.youtube.com/*",
     "https://*.googlevideo.com/*",
     "https://www.bilibili.com/*",
+    "https://www.douyin.com/*",
     "https://aisubtitle.hdslb.com/*",
     "https://*.bilivideo.com/*",
     "https://*.bilivideo.cn/*",
@@ -54,6 +55,7 @@
       "matches": [
         "https://www.youtube.com/*",
         "https://www.bilibili.com/*",
+        "https://www.douyin.com/*",
         "https://www.ted.com/*"
       ],
       "js": ["word-card.js", "content.js"],
@@ -64,6 +66,7 @@
       "matches": [
         "https://www.youtube.com/*",
         "https://www.bilibili.com/*",
+        "https://www.douyin.com/*",
         "https://www.ted.com/*"
       ],
       "js": ["inject.js"],

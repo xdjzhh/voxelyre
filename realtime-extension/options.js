@@ -4,9 +4,10 @@ const fileSync = globalThis.VoxelyreFileSync;
 const FIXED_SITES = [
   { name: "YouTube", host: "www.youtube.com" },
   { name: "哔哩哔哩", host: "www.bilibili.com" },
+  { name: "抖音", host: "www.douyin.com" },
   { name: "TED", host: "www.ted.com" },
 ];
-const FIXED_SITE_ROOTS = ["youtube.com", "bilibili.com", "ted.com"];
+const FIXED_SITE_ROOTS = ["youtube.com", "bilibili.com", "douyin.com", "ted.com"];
 const CUSTOM_SITES_KEY = "rtCustomSites";
 // 切换字幕来源时需要通知的已打开页面：内置网站 + 用户添加的网站
 let siteTabUrls = FIXED_SITES.map((site) => `https://${site.host}/*`);
