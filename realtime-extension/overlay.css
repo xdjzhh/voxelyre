@@ -257,10 +257,42 @@
 .rt-talk-refresh:hover { color: #326bc9; background: #eef4ff; }
 .rt-talk-close { width: 25px; height: 25px; color: #87909b; border: 1px solid #e7ebf0; border-radius: 8px; background: #f7f8fa; font-size: 18px; line-height: 20px; cursor: pointer; }
 .rt-talk-close:hover { color: #326bc9; background: #eef4ff; }
-.rt-talk-mode { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; margin: 10px 17px 0; padding: 3px; border: 1px solid #e7ebf0; border-radius: 9px; background: #f3f5f8; }
-.rt-talk-mode-option { padding: 5px 8px; color: #7c8591; border: 0 !important; border-radius: 7px; background: transparent !important; font-size: 11px; line-height: 1.3; cursor: pointer; transition: background .15s ease, color .15s ease, box-shadow .15s ease; }
-.rt-talk-mode-option:hover { color: #326bc9; }
-.rt-talk-mode-option.is-active { color: #20242b; background: #fff !important; box-shadow: 0 1px 3px rgba(20,30,50,.12); font-weight: 600; cursor: default; }
+/* 实时对话模式悬浮栏：挂在 body 上的独立浮层（不是对话面板的子元素）。
+   苹果系统风格的分段选择栏，底色、透明度、模糊和描边与字幕悬浮窗（#realtime-overlay-root）一致，
+   右边缘与悬浮窗右边缘对齐（见 positionTalkDock）。每一项只有文字，
+   选中项外面罩一个凸起的半透明玻璃胶囊（带白色高光边），胶囊在各项之间滑动；打开页面时没有默认选中项。
+   --rt-opacity 由 content.js 从悬浮窗同步过来。 */
+.rt-talk-dock, .rt-talk-dock * { all: initial; box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+.rt-talk-dock {
+  --rt-opacity: .68;
+  position: fixed;
+  z-index: 2147483647;
+  padding: 5px 6px;
+  border: 1px solid rgba(255, 255, 255, .13);
+  border-radius: 999px;
+  background: rgba(28, 28, 30, var(--rt-opacity));
+  box-shadow: 0 24px 70px rgba(0, 0, 0, .45), 0 4px 14px rgba(0, 0, 0, .25), inset 0 1px 0 rgba(255, 255, 255, .07);
+  color: #f5f5f7;
+  -webkit-backdrop-filter: blur(24px) saturate(135%);
+  backdrop-filter: blur(24px) saturate(135%);
+  animation: rt-talk-dock-in .25s ease-out;
+}
+.rt-talk-dock[hidden] { display: none; }
+.rt-talk-dock-list { position: relative; display: flex; align-items: stretch; gap: 4px; }
+/* 选中胶囊：比底栏略高，四周露出一点，形成凸起的效果 */
+.rt-talk-dock-glide { position: absolute; top: -5px; bottom: -5px; left: 0; width: 0; border-radius: 999px; background: linear-gradient(180deg, rgba(255, 255, 255, .2) 0%, rgba(255, 255, 255, .06) 100%); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .22), inset 0 1px 1px rgba(255, 255, 255, .3), 0 6px 16px rgba(0, 0, 0, .3), 0 1px 3px rgba(0, 0, 0, .2); pointer-events: none; opacity: 0; transition: transform .45s cubic-bezier(.22, 1, .36, 1), width .45s cubic-bezier(.22, 1, .36, 1), opacity .2s ease; }
+.rt-talk-dock.has-active .rt-talk-dock-glide { opacity: 1; }
+.rt-talk-dock-item { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 4px; padding: 8px 16px; border: 0; border-radius: 22px; background: none; color: #ffffff; cursor: pointer; transition: background-color .2s ease, color .2s ease; }
+.rt-talk-dock-item:hover, .rt-talk-dock-item:focus-visible { background: rgba(255, 255, 255, .08); outline: 0; }
+.rt-talk-dock-item.is-active { color: #ffffff; background: none; }
+/* 上面的样式重置会把颜色设成黑色，文字元素要显式跟随按钮的颜色 */
+.rt-talk-dock-label { color: inherit; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.rt-talk-dock-item.is-active .rt-talk-dock-label { font-weight: 600; }
+@keyframes rt-talk-dock-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: translateY(0); } }
+@media (prefers-reduced-motion: reduce) {
+  .rt-talk-dock { animation: none; }
+  .rt-talk-dock-glide, .rt-talk-dock-item { transition: none; }
+}
 .rt-talk-state { display: flex; align-items: center; justify-content: space-between; gap: 7px; padding: 10px 17px 0; color: #89929d; font-size: 11px; }
 .rt-talk-state-meta { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
 .rt-talk-state-dot { width: 7px; height: 7px; border-radius: 50%; background: #f1b44c; box-shadow: 0 0 0 3px rgba(241,180,76,.15); }

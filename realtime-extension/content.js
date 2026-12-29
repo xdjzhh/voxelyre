@@ -386,6 +386,7 @@ async function stopTalkSession(reason = "client_stop", statusText = "已停止")
   if (talkClosing) return;
   talkLog("stopping", { reason });
   talkClosing = true;
+  resetCompanion();
   talkReady = false;
   talkSessionStartSent = false;
   talkLog("stop requested", {
@@ -423,6 +424,62 @@ async function stopTalkSession(reason = "client_stop", statusText = "已停止")
   }
 }
 
+// ---------- 陪伴Max：用户开口时暂停视频，整段问答结束后再继续播放 ----------
+// 只在 talkMode === "companion" 时启用，上下文对话和闲聊不经过这里的任何逻辑。
+// 一次问答：用户开口（speech_started）→ 用户停话（speech_stopped）→ 模型答完（response.done）
+// → 再等 COMPANION_RESUME_WAIT_MS，期间用户没有重新开口才算整段问答结束，这时才恢复视频。
+// 最近字幕和麦克风音频走同一条对话连接（一个用户一条连接），不另开连接。
+const COMPANION_SNIPPET_CHARS = 200;   // 用户开口时发给模型的最近字幕长度（中继同样截到 200 字符）
+const COMPANION_RESUME_WAIT_MS = 2000; // 模型答完后留给用户接话的时间
+const companion = { active: false, userSpeaking: false, responding: false, resumeVideo: false, snippetSent: false, timer: null };
+
+function handleCompanionEvent(type, event) {
+  if (!videoEl) return;
+  if (type === "input_audio_buffer.speech_started") {
+    clearTimeout(companion.timer);
+    companion.userSpeaking = true;
+    // 用户这句话说完后模型会自动回答（server_vad），被这次开口打断的回答不算“答完”
+    companion.responding = true;
+    if (!companion.active) {
+      companion.active = true;
+      companion.snippetSent = false;
+      // 只恢复这里暂停的视频；用户自己暂停的保持不动
+      companion.resumeVideo = !videoEl.paused;
+      if (companion.resumeVideo) videoEl.pause();
+    }
+    // 同一段问答里再次开口是追问，视频没动、字幕没变，不再重复发送
+    if (!companion.snippetSent) {
+      companion.snippetSent = true;
+      const text = buildTalkVideoTranscript(COMPANION_SNIPPET_CHARS);
+      if (text) talkPort?.postMessage({ type: "subtitle.context", text });
+    }
+  } else if (type === "input_audio_buffer.speech_stopped") {
+    companion.userSpeaking = false;
+  } else if (type === "response.done") {
+    if (event.response?.status !== "cancelled" && event.status !== "cancelled") companion.responding = false;
+  } else {
+    return;
+  }
+  talkLog("companion exchange", { active: companion.active, userSpeaking: companion.userSpeaking, responding: companion.responding });
+  scheduleCompanionResume();
+}
+
+function scheduleCompanionResume() {
+  clearTimeout(companion.timer);
+  if (!companion.active || companion.userSpeaking || companion.responding) return;
+  companion.timer = setTimeout(() => {
+    if (!companion.userSpeaking && !companion.responding) resetCompanion();
+  }, COMPANION_RESUME_WAIT_MS);
+}
+
+// 结束当前这段问答并恢复视频。对话停止、连接断开、切换模式时也会调用，免得视频一直停着
+function resetCompanion() {
+  clearTimeout(companion.timer);
+  const resumeVideo = companion.resumeVideo;
+  Object.assign(companion, { active: false, userSpeaking: false, responding: false, resumeVideo: false, snippetSent: false });
+  if (resumeVideo && videoEl?.paused) videoEl.play().catch(() => {});
+}
+
 // 等待中：字幕较长时，中继要先生成视频总结，对话才会开始。面板头部显示提示，状态行显示“等待中”
 function setTalkContextWaiting(waiting) {
   talkPanel?.querySelector(".rt-talk-context-hint")?.toggleAttribute("hidden", !waiting);
@@ -441,6 +498,7 @@ function handleTalkEvent(event) {
         && (event.response?.status === "cancelled" || event.status === "cancelled"))) {
     stopTalkPlayback();
   }
+  if (talkMode === "companion") handleCompanionEvent(type, event);
   if (type === "session.context.pending") {
     talkLog("waiting for video brief");
     setTalkContextWaiting(true);
@@ -565,6 +623,7 @@ async function startTalkSession() {
       talkReady = false;
       realtimeTalkSessionId = null;
       talkSessionStartSent = false;
+      resetCompanion();
       setTalkContextWaiting(false);
       cleanupTalkMedia();
       const stop = dialog.querySelector(".rt-talk-stop");
@@ -575,6 +634,7 @@ async function startTalkSession() {
         type: "session.start",
         forceNew: talkForceNewOnStart,
         sampleRate: 16000,
+        // 中继按模式选择提示词：context / chat / companion
         mode: talkMode,
         videoContext: talkMode === "context" ? buildTalkVideoContext() : "",
       // 到当前播放位置为止最近的 4000 字符字幕：中继会把标题截到 500 字符、字幕截到最后 4000 字符（只截断不拒绝）
@@ -674,17 +734,13 @@ function createTalkPanel() {
     <div class="rt-talk-panel-header">
       <div class="rt-talk-panel-title">
         <span class="rt-talk-kicker">口语练习</span>
-        <strong>实时对话练习</strong>
+        <strong>实时对话练习<span class="rt-talk-mode-name"></span></strong>
         <span class="rt-talk-context-hint" hidden>字幕较长，正在生成视频总结，开始对话前请稍候</span>
       </div>
       <div class="rt-talk-panel-actions">
         <button class="rt-talk-refresh" type="button" aria-label="重新连接实时对话" title="重新连接">↻</button>
         <button class="rt-talk-close" type="button" aria-label="关闭实时对话面板">×</button>
       </div>
-    </div>
-    <div class="rt-talk-mode" role="radiogroup" aria-label="对话模式">
-      <button class="rt-talk-mode-option is-active" type="button" role="radio" aria-checked="true" data-talk-mode="context" title="开始对话时把视频标题和到当前播放位置为止的字幕发给模型">上下文对话</button>
-      <button class="rt-talk-mode-option" type="button" role="radio" aria-checked="false" data-talk-mode="chat" title="不发送视频内容，自由闲聊">闲聊</button>
     </div>
     <div class="rt-talk-state">
       <span class="rt-talk-state-meta"><span class="rt-talk-state-dot"></span><span class="rt-talk-state-text">等待连接</span></span>
@@ -701,15 +757,6 @@ function createTalkPanel() {
     <div class="rt-talk-panel-footer">WebSocket · 实时语音对话</div>
   `;
   document.body.appendChild(talkPanel);
-  talkPanel.querySelectorAll("[data-talk-mode]").forEach((option) => {
-    option.addEventListener("click", () => {
-      if (option.dataset.talkMode === talkMode) return;
-      talkModePickedByUser = true;
-      setTalkMode(option.dataset.talkMode);
-      // 模式在会话建立时确定（是否发送上下文、用哪套提示词），切换后重连才生效
-      if (talkPort || talkStream || talkAudioContext) void restartTalkSession();
-    });
-  });
   void loadTalkMode();
   talkPanel.querySelector(".rt-talk-refresh").addEventListener("click", () => {
     void restartTalkSession();
@@ -756,6 +803,7 @@ function initTalkModelPref() {
       if (area !== "local" || !changes.realtimeTalkModel) return;
       talkModelPref = changes.realtimeTalkModel.newValue || "qwen-free";
       syncTalkButtonHint();
+      hideTalkDock();
     });
   } catch (_error) {}
 }
@@ -863,13 +911,16 @@ function toggleTalkPanel() {
   panel?.classList.toggle("talk-panel-open", !dialog.hidden);
   if (!dialog.hidden) {
     if (!talkPanelDetached) positionTalkPanel();
+    hideTalkDock();
     void startTalkSession();
   } else {
     void stopTalkSession("dialog_close");
   }
 }
 
-// 实时对话模式："context"（发送视频上下文）| "chat"（闲聊，不发送），由中继按模式选择提示词
+// 实时对话模式："context"（上下文对话，发送视频上下文）| "chat"（闲聊，不发送）| "companion"（陪伴Max，用户开口时才发送最近字幕）。
+// 中继按模式选择提示词，三个模式各用各的提示词；三种模式都走同一条 WS（一个用户一条连接），互不影响。
+const TALK_MODES = ["context", "chat", "companion"];
 const TALK_MODE_KEY = "talkMode";
 // 上下文对话发送给中继的字幕上限（字符）：到当前播放位置为止最近的一段字幕。
 // 中继把标题和字幕合计截到 4500 字符以内（只截断不拒绝），提示词里最多放 4000 字符
@@ -878,13 +929,22 @@ let talkModeLoaded = null;
 let talkModePickedByUser = false;
 
 function setTalkMode(mode) {
-  talkMode = mode === "chat" ? "chat" : "context";
-  talkPanel?.querySelectorAll("[data-talk-mode]").forEach((option) => {
-    const active = option.dataset.talkMode === talkMode;
-    option.classList.toggle("is-active", active);
-    option.setAttribute("aria-checked", String(active));
-  });
+  talkMode = TALK_MODES.includes(mode) ? mode : "context";
+  // 面板标题后面显示当前模式，例如「实时对话练习 - 闲聊」
+  const label = TALK_DOCK_ITEMS.find((item) => item.mode === talkMode)?.label;
+  const modeName = talkPanel?.querySelector(".rt-talk-mode-name");
+  if (modeName) modeName.textContent = label ? ` - ${label}` : "";
   try { void chrome.storage.local.set({ [TALK_MODE_KEY]: talkMode }); } catch (_error) {}
+}
+
+// 悬浮栏里的选中框：只在用户点过某一格之后出现，打开页面时没有默认选中项
+function markTalkDock(mode) {
+  talkDock?.querySelectorAll("[data-talk-mode]").forEach((item) => {
+    const active = item.dataset.talkMode === mode;
+    item.classList.toggle("is-active", active);
+    item.setAttribute("aria-checked", String(active));
+  });
+  syncTalkDockGlide();
 }
 
 function loadTalkMode() {
@@ -892,10 +952,124 @@ function loadTalkMode() {
     talkModeLoaded = (async () => {
       let stored = null;
       try { stored = (await chrome.storage.local.get(TALK_MODE_KEY))[TALK_MODE_KEY]; } catch (_error) {}
-      if (talkPanel && !talkModePickedByUser) setTalkMode(stored === "chat" ? "chat" : "context");
+      if (talkPanel && !talkModePickedByUser) setTalkMode(TALK_MODES.includes(stored) ? stored : "context");
     })();
   }
   return talkModeLoaded;
+}
+
+// ---------- 对话模式悬浮栏 ----------
+// 鼠标移到实时对话按钮上时，在按钮上方弹出横向排列的玻璃栏，三个模式各占一格。
+// 悬浮窗根节点是 overflow: hidden，栏放在窗口内会被裁掉，所以做成挂在 body 上的独立浮层，按按钮位置定位。
+// 悬浮栏是白色毛玻璃样式，选中项用一圈滑动的椭圆线框标出，见 overlay.css 的 .rt-talk-dock。
+const TALK_DOCK_ITEMS = [
+  {
+    mode: "context", label: "上下文对话", title: "开始对话时把视频标题和到当前播放位置为止的字幕发给模型",
+  },
+  {
+    mode: "chat", label: "闲聊", title: "不发送视频内容，自由闲聊",
+  },
+  {
+    mode: "companion", label: "陪伴Max", title: "看视频时开口提问会自动暂停视频，模型结合刚才的字幕回答；整段问答结束后自动继续播放",
+  },
+];
+let talkDock = null;
+let talkDockHideTimer = null;
+
+function createTalkDock() {
+  if (talkDock) return talkDock;
+  talkDock = document.createElement("div");
+  talkDock.className = "rt-talk-dock";
+  talkDock.setAttribute("role", "radiogroup");
+  talkDock.setAttribute("aria-label", "对话模式");
+  talkDock.hidden = true;
+  talkDock.innerHTML = `<div class="rt-talk-dock-list"><span class="rt-talk-dock-glide" aria-hidden="true"></span>${TALK_DOCK_ITEMS.map(({ mode, label, title }) => `
+    <button class="rt-talk-dock-item" type="button" role="radio" aria-checked="false" data-talk-mode="${mode}" title="${title}">
+      <span class="rt-talk-dock-label">${label}</span>
+    </button>`).join("")}</div>`;
+  document.body.appendChild(talkDock);
+  talkDock.addEventListener("click", (event) => {
+    const option = event.target.closest("[data-talk-mode]");
+    if (option) launchTalkMode(option.dataset.talkMode);
+  });
+  // 从按钮移到栏上要经过一段空隙，延迟隐藏，鼠标进入栏时取消
+  talkDock.addEventListener("pointerenter", () => clearTimeout(talkDockHideTimer));
+  talkDock.addEventListener("pointerleave", scheduleTalkDockHide);
+  return talkDock;
+}
+
+function positionTalkDock() {
+  if (!talkButton || !talkDock) return;
+  const rect = talkButton.getBoundingClientRect();
+  const width = talkDock.offsetWidth || 300;
+  const height = talkDock.offsetHeight || 40;
+  // 默认显示在按钮上方；按钮离窗口顶部太近时改到按钮下方
+  let top = rect.top - height - 12;
+  if (top < 8) top = rect.bottom + 12;
+  // 右边缘与字幕悬浮窗的右边缘对齐
+  const panelRect = panel?.getBoundingClientRect();
+  const anchorRight = panelRect ? panelRect.right : rect.right;
+  const left = Math.max(8, Math.min(anchorRight - width, window.innerWidth - width - 8));
+  talkDock.style.left = `${left}px`;
+  talkDock.style.top = `${top}px`;
+}
+
+function showTalkDock() {
+  // 千问App免费对话不选模式：点击按钮直接跳转千问App，不显示悬浮栏
+  if (talkModelPref === "qwen-free") return;
+  clearTimeout(talkDockHideTimer);
+  createTalkDock();
+  if (talkDock.hidden) {
+    talkDock.hidden = false;
+    // 透明度跟随悬浮窗的透明度滑块
+    const opacity = panel ? getComputedStyle(panel).getPropertyValue("--rt-opacity").trim() : "";
+    talkDock.style.setProperty("--rt-opacity", opacity || ".68");
+    positionTalkDock();
+    syncTalkDockGlide();
+  }
+}
+
+// 指示条滑到当前模式所在的格子（隐藏状态下量不到位置，所以显示时也要同步一次）
+function syncTalkDockGlide() {
+  if (!talkDock || talkDock.hidden) return;
+  const active = talkDock.querySelector(".rt-talk-dock-item.is-active");
+  const glide = talkDock.querySelector(".rt-talk-dock-glide");
+  if (!active || !glide) {
+    talkDock.classList.remove("has-active");
+    return;
+  }
+  talkDock.classList.add("has-active");
+  glide.style.width = `${active.offsetWidth}px`;
+  glide.style.transform = `translateX(${active.offsetLeft}px)`;
+}
+
+function scheduleTalkDockHide() {
+  clearTimeout(talkDockHideTimer);
+  talkDockHideTimer = setTimeout(hideTalkDock, 240);
+}
+
+function hideTalkDock() {
+  clearTimeout(talkDockHideTimer);
+  if (talkDock) talkDock.hidden = true;
+}
+
+// 点击栏里的某个模式：记住选择并打开实时对话框。对话框已经打开时不会关掉它，
+// 只在模式变了的情况下用新模式重连（模式在会话建立时确定，切换后重连才生效）。
+function launchTalkMode(mode) {
+  if (!TALK_MODES.includes(mode)) return;
+  const changed = mode !== talkMode;
+  if (changed) {
+    talkModePickedByUser = true;
+    setTalkMode(mode);
+  }
+  markTalkDock(mode);
+  hideTalkDock();
+  const dialog = createTalkPanel();
+  if (dialog.hidden) {
+    void toggleTalkPanel();
+    return;
+  }
+  if (changed) void restartTalkSession();
 }
 
 // 上下文对话可用的字幕来源：网站字幕模式下用整份字幕，其他模式下用已识别的字幕历史
@@ -910,8 +1084,8 @@ function buildTalkVideoContext() {
   return `视频标题：${title || "未知"}`;
 }
 
-// 到当前播放位置为止、最近的 TALK_TRANSCRIPT_MAX_CHARS 个字符的字幕（按时间顺序），直接放进实时对话的提示词
-function buildTalkVideoTranscript() {
+// 到当前播放位置为止、最近的 maxChars 个字符的字幕（按时间顺序）。上下文对话用默认的 4000 字符放进提示词，陪伴Max 只取最后 200 字符
+function buildTalkVideoTranscript(maxChars = TALK_TRANSCRIPT_MAX_CHARS) {
   const now = Number(videoEl?.currentTime);
   const lines = [];
   let chars = 0;
@@ -923,14 +1097,12 @@ function buildTalkVideoTranscript() {
     if (!text || (Number.isFinite(now) && Number(cue.start) > now + 2)) continue;
     lines.push(text);
     chars += text.length + 1;
-    if (chars >= TALK_TRANSCRIPT_MAX_CHARS) break;
+    if (chars >= maxChars) break;
   }
   talkLog("video transcript built", { mode: currentMode, cueCount: lines.length, chars });
   const transcript = lines.reverse().join("\n");
   // 最后一条字幕较长，或者单条字幕就超过上限时，截掉开头，保证发给中继的不超过上限
-  return transcript.length > TALK_TRANSCRIPT_MAX_CHARS
-    ? transcript.slice(-TALK_TRANSCRIPT_MAX_CHARS)
-    : transcript;
+  return transcript.length > maxChars ? transcript.slice(-maxChars) : transcript;
 }
 
 async function restartTalkSession() {
@@ -1553,6 +1725,12 @@ function injectOverlay() {
   document.body.appendChild(panel);
   talkButton = panel.querySelector(".rt-talk-button");
   talkButton.addEventListener("click", toggleTalkPanel);
+  // 鼠标移到对话按钮上时显示模式悬浮栏；键盘聚焦到按钮时同样显示
+  talkButton.addEventListener("pointerenter", showTalkDock);
+  talkButton.addEventListener("pointerleave", scheduleTalkDockHide);
+  talkButton.addEventListener("focus", showTalkDock);
+  talkButton.addEventListener("blur", scheduleTalkDockHide);
+  createTalkDock();
   initTalkModelPref();
   syncTalkButtonHint();
   createTalkPanel();

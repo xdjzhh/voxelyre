@@ -253,3 +253,81 @@ func TestRelayBrowserDoesNotForwardRealtimeControlEvents(t *testing.T) {
 		t.Fatal("relayBrowser did not stop after session.stop")
 	}
 }
+
+// 陪伴Max：扩展端发来的最近字幕只保留最后 200 个字符，包成一条用户文本消息送给 Qwen；空字幕不发
+func TestRelayCompanionSnippetIsClippedAndSentAsUserText(t *testing.T) {
+	long := strings.Repeat("旧", 150) + strings.Repeat("新", 150)
+	cases := []struct {
+		name, text string
+		want       string
+	}{
+		{name: "long subtitle keeps its last 200 runes", text: long, want: strings.Repeat("旧", 50) + strings.Repeat("新", 150)},
+		{name: "short subtitle is kept as is", text: " Hello world ", want: "Hello world"},
+		{name: "empty subtitle sends nothing", text: "  ", want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			browser, browserEnd := newWSPair(t)
+			qwenClient, qwenEnd := newWSPair(t)
+			s := &session{realtimeSessionID: "companion-test", browser: browserEnd, qwen: qwenEnd, closed: make(chan struct{}), created: time.Now()}
+			done := make(chan struct{})
+			go func() {
+				relayBrowser(s, config{})
+				close(done)
+			}()
+			defer func() {
+				_ = browser.WriteJSON(map[string]any{"type": "session.stop"})
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("relayBrowser did not stop after session.stop")
+				}
+			}()
+			if err := browser.WriteJSON(map[string]any{"type": "subtitle.context", "text": tc.text}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.want == "" {
+				_ = qwenClient.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+				var forwarded map[string]any
+				if err := qwenClient.ReadJSON(&forwarded); err == nil {
+					t.Fatalf("event %v was sent to Qwen for an empty subtitle", forwarded["type"])
+				}
+				return
+			}
+			_ = qwenClient.SetReadDeadline(time.Now().Add(5 * time.Second))
+			var event struct {
+				Type string `json:"type"`
+				Item struct {
+					Type    string `json:"type"`
+					Role    string `json:"role"`
+					Content []struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"item"`
+			}
+			if err := qwenClient.ReadJSON(&event); err != nil {
+				t.Fatal(err)
+			}
+			if event.Type != "conversation.item.create" || event.Item.Type != "message" || event.Item.Role != "user" || len(event.Item.Content) != 1 {
+				t.Fatalf("got %+v, want one user message item", event)
+			}
+			if event.Item.Content[0].Type != "input_text" || event.Item.Content[0].Text != companionSnippetBlock+tc.want {
+				t.Fatalf("text = %q, want the subtitle block followed by the last %d runes", event.Item.Content[0].Text, maxCompanionSnippetRunes)
+			}
+		})
+	}
+}
+
+// 陪伴Max 使用自己的提示词；上下文对话和闲聊的提示词不受影响
+func TestTalkInstructionsKeepsCompanionSeparate(t *testing.T) {
+	if got := talkInstructions("companion", "", ""); got != talkBasePrompt+talkCompanionPrompt {
+		t.Fatalf("companion instructions = %q..., want the base prompt followed by the companion prompt", firstRunes(got, 40))
+	}
+	if got := talkInstructions("chat", "视频标题：x", "字幕"); got != talkBasePrompt+talkChatPrompt {
+		t.Fatalf("chat instructions = %q..., want the base prompt followed by the chat prompt", firstRunes(got, 40))
+	}
+	if got, want := talkInstructions("context", "视频标题：x", "字幕"), talkBasePrompt+talkContextPrompt+"\n\n【视频信息】\n视频标题：x\n\n字幕"; got != want {
+		t.Fatalf("context instructions = %q..., want %q...", firstRunes(got, 40), firstRunes(want, 40))
+	}
+}

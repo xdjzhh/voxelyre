@@ -508,6 +508,11 @@ async function handleRealtimeTalkPortMessage(port, message) {
     if (port === realtimeTalkActivePort && realtimeTalkWs?.readyState === WebSocket.OPEN) realtimeTalkWs.send(JSON.stringify(message));
     return;
   }
+  // 陪伴Max：用户开口时附上的最近字幕。只在当前活动端口的会话就绪后转发，仍走同一条 WS（一个用户一条连接）
+  if (message.type === "subtitle.context") {
+    if (port === realtimeTalkActivePort && realtimeTalkReady && realtimeTalkWs?.readyState === WebSocket.OPEN) realtimeTalkWs.send(JSON.stringify(message));
+    return;
+  }
   if (message.type === "session.stop" && port === realtimeTalkActivePort) {
     await serializeRealtimeTalkOp(async () => {
       realtimeTalkActivePort = null;

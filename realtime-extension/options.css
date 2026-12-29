@@ -143,3 +143,26 @@ code { color: #8b6900; }
   .nav-group { width: 100%; }
   .row { grid-template-columns: minmax(0, 1fr); align-items: start; }
 }
+
+/* ---------- 视频推荐：筛选工具栏 + 分类标签 + 视频卡片网格 ---------- */
+.recommend-toolbar { display: flex; gap: 10px; margin: 12px 0 10px; }
+.recommend-toolbar .control-input { flex: 1; min-width: 0; }
+.recommend-toolbar .control-select { flex: none; min-width: 140px; }
+.recommend-cats { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 4px; }
+.recommend-cat { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px; color: #53677f; border: 1px solid #d9e7f7; border-radius: 99px; background: rgba(255,255,255,.85); font-size: 13px; font-weight: 600; transition: color .15s ease, border-color .15s ease, background .15s ease; }
+.recommend-cat span { color: #9db0c5; font-size: 12px; font-weight: 600; }
+.recommend-cat:hover { color: #8b6900; border-color: #f0cf4d; background: #fff9db; }
+.recommend-cat.is-active { color: #5b4600; border-color: #f0cf4d; background: #fff3c4; }
+.recommend-cat.is-active span { color: #a98a1d; }
+.recommend-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(228px, 1fr)); gap: 14px; margin-top: 10px; }
+.recommend-card { display: flex; flex-direction: column; overflow: hidden; color: inherit; text-decoration: none; border: 1px solid rgba(214,231,248,.94); border-radius: 12px; background: #ffffff; box-shadow: 0 3px 10px rgba(92,132,175,.08); transition: transform .15s ease, box-shadow .15s ease, border-color .15s ease; }
+.recommend-card:hover { transform: translateY(-2px); border-color: #b9d2ee; box-shadow: 0 8px 18px rgba(92,132,175,.14); }
+.recommend-thumb { position: relative; display: block; aspect-ratio: 16 / 9; background: #eef5fc; }
+.recommend-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.recommend-meta { position: absolute; right: 6px; bottom: 6px; display: flex; gap: 4px; }
+.recommend-meta span { padding: 2px 7px; color: #ffffff; border-radius: 6px; background: rgba(23,34,48,.72); font-size: 11px; font-weight: 600; }
+.recommend-body { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px 12px; }
+.recommend-title { color: #243449; font-size: 14px; font-weight: 600; line-height: 1.4; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.recommend-source { color: #8a9bb0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.recommend-value { color: #53677f; font-size: 12px; line-height: 1.45; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.recommend-more { display: flex; justify-content: center; margin-top: 14px; }

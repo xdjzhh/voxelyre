@@ -33,6 +33,7 @@
       <a class="nav-item is-active" href="#section-account">个人中心</a>
       <p class="nav-group">设置</p>
       <a class="nav-item" href="#section-asr">字幕识别</a>
+      <a class="nav-item" href="#section-recommend">视频推荐</a>
       <a class="nav-item" href="#section-favorites">收藏</a>
       <a class="nav-item" href="#section-review">收藏回顾</a>
       <a class="nav-item" href="#section-sites">生效网站</a>
@@ -129,6 +130,23 @@
           </div>
         </div>
         <p id="asrStatus" class="row-status" role="status"></p>
+      </section>
+
+      <section id="section-recommend" class="panel" hidden>
+        <h1>视频推荐</h1>
+        <p class="panel-desc">预制的学习视频，按分类与平台筛选；点击卡片在新标签页打开，生效网站上的页面可直接使用实时字幕。</p>
+        <div class="recommend-toolbar">
+          <input id="recommendSearch" class="control-input" type="search" placeholder="搜索标题、频道或合集" aria-label="搜索视频" autocomplete="off">
+          <select id="recommendSite" class="control-select" aria-label="平台">
+            <option value="">全部平台</option>
+          </select>
+        </div>
+        <div id="recommendCats" class="recommend-cats"></div>
+        <p id="recommendStatus" class="row-status" role="status"></p>
+        <div id="recommendGrid" class="recommend-grid"></div>
+        <div class="recommend-more">
+          <button id="recommendMore" class="ghost-button" type="button" hidden>加载更多</button>
+        </div>
       </section>
 
       <section id="section-favorites" class="panel" hidden>
@@ -241,6 +259,7 @@
 
   <script src="gateway-config.js"></script>
   <script src="favorites-sync.js"></script>
+  <script src="recommend.js"></script>
   <script src="word-card.js"></script>
   <script src="fx.js"></script>
   <script src="options.js"></script>

@@ -165,10 +165,28 @@ const talkChatPrompt = `
 - 开场时由你直接抛出一个具体的轻松话题，例如生活、兴趣、旅行、食物、电影音乐、学习或工作，不要问他想聊什么。
 - 不要提到视频，也不要主动问任何和视频有关的内容；学习者自己想聊视频时可以顺着聊。`
 
-// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，其余一律按上下文对话处理；videoKnowledge 是要追加的字幕块（见 videoKnowledge()）
+// 陪伴Max 独有的提示词：学习者边看视频边提问，不事先带视频内容
+const talkCompanionPrompt = `
+本次对话模式：陪伴模式。学习者正在看视频，你在旁边陪着他，随时回答他关于视频的问题。
+- 开场时简短打个招呼，告诉他看视频时有不懂的地方可以随时开口问你，问完就停下来等他。不要抛出话题，免得打扰他看视频。
+- 他每次开口时，前面会附有一条【视频字幕】，是他开口前视频里刚讲过的最后一小段内容（视频较长时只有最后约 200 个字符）。
+- 结合这段字幕回答他的问题，例如解释刚讲到的内容、词句的意思，或者回答他关于视频的疑问。
+- 每次回答 1 到 3 句，答完就停下来，让他回去继续看视频。他继续追问时再接着回答，不要主动追问或展开新的话题。
+- 没有附字幕时，就问他想了解什么。`
+
+// 陪伴Max 中学习者开口时附上的最近字幕：中继收到的文本最多保留 maxCompanionSnippetRunes 个字符
+const (
+	maxCompanionSnippetRunes = 200
+	companionSnippetBlock    = "【视频字幕】（学习者开口前视频里刚讲过的最后一小段内容）\n"
+)
+
+// talkInstructions 按模式拼出完整提示词："chat" 为闲聊，"companion" 为陪伴Max，其余一律按上下文对话处理；videoKnowledge 是要追加的字幕块（见 videoKnowledge()）
 func talkInstructions(mode, videoContext, videoKnowledge string) string {
-	if mode == "chat" {
+	switch mode {
+	case "chat":
 		return talkBasePrompt + talkChatPrompt
+	case "companion":
+		return talkBasePrompt + talkCompanionPrompt
 	}
 	instructions := talkBasePrompt + talkContextPrompt
 	if strings.TrimSpace(videoContext) != "" {
@@ -352,6 +370,23 @@ func relayQwen(s *session) {
 	}
 }
 
+// companionSnippetItem 把陪伴Max 的最近字幕包成一条用户文本消息（和开场白用的占位消息同一种格式），
+// 放在学习者这句话的语音前面，模型回答时能同时看到字幕和问题。空文本返回 nil
+func companionSnippetItem(text any) map[string]any {
+	value, _ := text.(string)
+	runes := []rune(strings.TrimSpace(value))
+	if len(runes) == 0 {
+		return nil
+	}
+	if len(runes) > maxCompanionSnippetRunes {
+		runes = runes[len(runes)-maxCompanionSnippetRunes:]
+	}
+	return map[string]any{"type": "conversation.item.create", "item": map[string]any{
+		"type": "message", "role": "user",
+		"content": []map[string]any{{"type": "input_text", "text": companionSnippetBlock + string(runes)}},
+	}}
+}
+
 func relayBrowser(s *session, c config) {
 	defer func() {
 		if !s.closedAt.Load() {
@@ -394,8 +429,14 @@ func relayBrowser(s *session, c config) {
 			_ = s.sendBrowser(websocket.TextMessage, jsonText(map[string]any{"type": "session.pong", "sessionId": s.realtimeSessionID, "realtimeSessionId": s.realtimeSessionID}))
 		case "client.log":
 			log.Printf("[REALTIME_TALK_CLIENT] session=%s %s", s.realtimeSessionID[:8], event["message"])
+		case "subtitle.context":
+			// 陪伴Max：学习者开口时，扩展端发来他开口前视频里刚讲过的最后一小段字幕（见 companionSnippetItem）。
+			// 这是唯一允许放进对话的扩展端文本，长度固定截到 maxCompanionSnippetRunes 个字符，绕不过长度限制
+			if item := companionSnippetItem(event["text"]); item != nil {
+				_ = s.sendQwen(jsonText(item))
+			}
 		default:
-			// 扩展端只发送 session.start / session.stop / session.ping / client.log 和音频帧，其他消息一律不转发。
+			// 扩展端只发送 session.start / session.stop / session.ping / client.log / subtitle.context 和音频帧，其他消息一律不转发。
 			// 旧版本从这里转发 response.create、response.cancel、conversation.item.create、input_audio_buffer.commit、
 			// input_audio_buffer.clear，扩展端从未使用；其中 conversation.item.create 可以携带任意长度的文本，
 			// 会绕过视频标题和字幕的长度限制，所以已去掉。打断 AI 说话靠 server_vad 由 Qwen 自动完成，不需要 response.cancel。
