@@ -42,22 +42,6 @@ function b64ToBuf(base64) {
 }
 
 chrome.runtime.onConnect.addListener((port) => {
-  if (port.name === "local-asr") {
-    // （遗留路径）background LocalAsrTransport 桥
-    const worker = ensureLocalWorker();
-    const session = ++nextSession;
-    localPorts.set(session, port);
-    port.onMessage.addListener((message) => {
-      const pcm = message.pcm ? Int16Array.from(message.pcm).buffer : null;
-      worker.postMessage({ session, control: message.control, pcm }, pcm ? [pcm] : []);
-    });
-    port.onDisconnect.addListener(() => {
-      localPorts.delete(session);
-      worker.postMessage({ session, disconnect: true });
-    });
-    return;
-  }
-
   if (port.name !== "pcm-local") return;
   const worker = ensureLocalWorker();
   const session = ++nextSession;

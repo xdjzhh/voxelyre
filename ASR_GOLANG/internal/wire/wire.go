@@ -24,8 +24,8 @@ const (
 	KindPong   byte = 105
 )
 
-// Frame is the private Gateway <-> ASR worker transport frame.
-// The browser-facing protocol remains the existing JSON + PCM WebSocket API.
+// Frame 是 Gateway <-> ASR worker 的私有传输帧协议。
+// 当前网关服务壳暂无调用方，保留作为后续 ASR 功能与模型请求接入的协议基座。
 type Frame struct {
 	Kind      byte
 	SessionID string

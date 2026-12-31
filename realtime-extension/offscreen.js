@@ -1,8 +1,8 @@
-// offscreen 文档：运行内置方案的本地识别 Worker（local-asr/host.js）
+// offscreen 文档：运行 TinyASR 本地识别 Worker（local-asr/host.js）
 
 // 维持 offscreen 存活：真实音频活动（静音 oscillator）使 AUDIO_PLAYBACK reason 成立。
 // 没有它 Chrome 会在 SW 被回收时连带关闭 offscreen（reason 失效即清理），
-// 导致内置方案每 ~30s 静默死亡。
+// 导致 TinyASR 每 ~30s 静默死亡。
 try {
   const keepAliveCtx = new AudioContext();
   const keepAliveOsc = keepAliveCtx.createOscillator();
