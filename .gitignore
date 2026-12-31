@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.pyd
+AGENTS.md
 .env
 **/.env
 !nginx/.env
@@ -27,10 +28,6 @@ venv/
 env/
 .pytest_cache/
 .mypy_cache/
-
-# Local ASR runtime data
-ASR/
-ASRmodels/
 
 # Browser-extension/build artifacts
 node_modules/
@@ -72,4 +69,7 @@ realtime_talk_golang/*.test
 realtime_talk_golang/docker/realtime-talk-golang-linux
 
 # ASR model weights (large binaries)
+# 扩展按需经网关安装到扩展目录的 TinyASR 语言包属运行时数据，只有内置包进 git
+realtime-extension/local-asr/tinyasr/*.tzf.gz
+!realtime-extension/local-asr/tinyasr/en-ru-uk.tzf.gz
 

@@ -1,12 +1,9 @@
 # Build context whitelist: what docker/Dockerfile needs.
-# The Go gateway is compiled inside the image (gateway-build stage), so the Go sources are included;
-# the C++ worker sources and the sherpa-onnx tarball are compiled/unpacked in the runtime stage.
+# The Go gateway is compiled inside the image (build stage); the language packs are
+# copied into the runtime stage (key distribution asset of this service).
 *
 !docker/Dockerfile
-!docker/sherpa-cuda-linux.tar.bz2
 !go.mod
-!go.sum
 !cmd/
 !internal/
-!workers/cpp/real_worker.cpp
-!workers/cpp/worker_protocol.hpp
+!packs/

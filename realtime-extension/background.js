@@ -555,9 +555,16 @@ async function syncCustomSiteScripts() {
   const sites = (Array.isArray(stored) ? stored : []).filter((site) => typeof site?.pattern === "string" && !isBuiltin(site));
   const wanted = new Map(sites.flatMap((site) => customContentScripts(site.pattern)).map((script) => [script.id, script]));
   const registered = await chrome.scripting.getRegisteredContentScripts();
-  const stale = registered.filter((script) => script.id.startsWith(CUSTOM_SCRIPT_PREFIX) && !wanted.has(script.id)).map((script) => script.id);
+  // 脚本清单有变（如文件改名）时一并重注册：id 相同但 js/css/matches 不一致的旧注册也要清掉
+  const sameShape = (script, existing) => JSON.stringify([script.js, script.css, script.matches])
+    === JSON.stringify([existing.js, existing.css, existing.matches]);
+  const stale = registered.filter((script) => {
+    if (!script.id.startsWith(CUSTOM_SCRIPT_PREFIX)) return false;
+    const wantedScript = wanted.get(script.id);
+    return !wantedScript || !sameShape(wantedScript, script);
+  }).map((script) => script.id);
   if (stale.length) await chrome.scripting.unregisterContentScripts({ ids: stale });
-  const missing = [...wanted.values()].filter((script) => !registered.some((item) => item.id === script.id));
+  const missing = [...wanted.values()].filter((script) => !registered.some((item) => item.id === script.id && sameShape(script, item)));
   if (missing.length) await chrome.scripting.registerContentScripts(missing);
 }
 
@@ -934,6 +941,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     fetchPronunciation(String(message.text || ""), String(message.lang || ""))
       .then((result) => sendResponse(result))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
+    return true;
+  }
+
+  if (message.type === "GET_AUTH_TOKEN") {
+    // 语言包装包请求要带登录令牌，而令牌只能由后台读取；仅回应自家 offscreen 文档，不暴露给 content/页面
+    if (sender.url !== chrome.runtime.getURL("offscreen.html")) { sendResponse({ token: "" }); return false; }
+    currentAuthState()
+      .then((state) => sendResponse({ token: state?.token || "" }))
+      .catch(() => sendResponse({ token: "" }));
     return true;
   }
 

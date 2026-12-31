@@ -66,6 +66,9 @@ let youtubeEnableAttempts = 0;
 // 两方案互斥：null（未启动）| "tinyasr"（TinyASR 本地识别）| "web"（网站字幕劫持）
 // 切换方案时中断当前方案并清空全部字幕，不保留历史记录。
 let currentMode = null;
+// 内置模型识别语言（popup「识别语言」卡片写入 rtAsrLang）；
+// 会话进行中变更会在 storage.onChanged 里原地重启字幕会话生效。
+let asrLang = "en";
 
 // ---------- 悬浮窗 ----------
 const ROOT_ID = "realtime-overlay-root";
@@ -177,6 +180,15 @@ function appendTranscriptRecord(j, startSec, endSec) {
   ));
   if (duplicateIndex >= 0) transcriptState.historyRecords[duplicateIndex] = record;
   else transcriptState.historyRecords.push(record);
+  // TinyASR 窗口级重写会吞并多个旧段：删除被新记录完整覆盖的旧记录，回放才不会重复渲染
+  for (let i = transcriptState.historyRecords.length - 1; i >= 0; i--) {
+    const previous = transcriptState.historyRecords[i];
+    if (previous === record || previous.mode !== record.mode) continue;
+    if (Number(previous.start) >= start - 0.25 && Number(previous.end) <= end + 0.25) {
+      transcriptState.historyKeys.delete(previous.key);
+      transcriptState.historyRecords.splice(i, 1);
+    }
+  }
   transcriptState.historyRecords.sort((a, b) => a.start - b.start);
 }
 
@@ -1971,6 +1983,24 @@ async function querySubtitleDatabase(payload) {
   positionWordExplainPanel();
 }
 
+// TinyASR 的 replace 是窗口级重写：删除当前会话中被该窗口完整覆盖的旧定稿行
+// （其文本已包含在重写文本内），避免同一内容既留旧行又并进重写行形成巨段
+function removeLinesCoveredByReplaceWindow(startSec, endSec, id) {
+  if (!isAsrMode(currentMode) || !rtList) return;
+  for (const line of Array.from(rtList.children)) {
+    const existingId = line.dataset.seg || "";
+    if (!existingId || existingId === id) continue;
+    if (!line.classList.contains("final")) continue;
+    const existingStart = Number(line.dataset.start);
+    const existingEnd = Number(line.dataset.end || line.dataset.start);
+    if (!Number.isFinite(existingStart) || !Number.isFinite(existingEnd)) continue;
+    if (existingStart >= startSec - 0.25 && existingEnd <= endSec + 0.25) {
+      dbg("drop-replace-covered-line", { old: existingId, next: id, start: Number(startSec.toFixed(3)) });
+      line.remove();
+    }
+  }
+}
+
 // 字幕渲染：同 segmentId 替换（partial 修正不堆叠）；带视频内起始时间，点击跳转
 function removeOverlappingAsrLines(startSec, endSec, id) {
   if (!isAsrMode(currentMode) || !rtList) return;
@@ -2043,7 +2073,7 @@ function renderSubtitle(j) {
     line.dataset.offset = offset;
     const startSec0 = j.absoluteTime ? Number(j.start || 0) : offset + Number(j.start || 0);
     // #region debug-point render-new
-    dbg("render-new", { seg: id, type: j.type, offset: Number(offset.toFixed(2)), start: Number((j.start || 0).toFixed?.(2) ?? j.start), lines: rtList.children.length, capOff: captureOffset === null ? null : Number(captureOffset.toFixed(2)) });
+    dbg("render-new", { seg: id, type: j.type, dSeg: j.dbgSeg, dSess: j.dbgSess, offset: Number(offset.toFixed(2)), start: Number((j.start || 0).toFixed?.(2) ?? j.start), lines: rtList.children.length, capOff: captureOffset === null ? null : Number(captureOffset.toFixed(2)) });
     // #endregion
     const time = document.createElement("span");
     time.className = "rt-time";
@@ -2082,6 +2112,11 @@ function renderSubtitle(j) {
     ? Number(j.end || j.start || 0)
     : Number(line.dataset.offset) + Number(j.end || j.start || 0));
   const isFinal = j.type === "subtitle.final" || isRevision;
+  // TinyASR 窗口级重写：先删除被重写窗口完整覆盖的旧定稿行（跨会话旧行由
+  // removeOverlappingAsrLines 处理，这里只管当前会话内部）
+  if (currentMode === "tinyasr" && isFinal && !j.replay && !j.absoluteTime) {
+    removeLinesCoveredByReplaceWindow(startSec, Number(line.dataset.end), id);
+  }
   line.className = "rt-line " + (isFinal ? "final" : "partial") + (isRevision ? " revised" : "");
   // partial 阶段 ASR 可能回修正起始时间，同步更新
   const timeEl = line.querySelector(".rt-time");
@@ -3144,18 +3179,18 @@ function onLocalAsrPortMessage(data) {
     if (!waitingForSessionRestart) renderSubtitle(ev);
   } else if (ev.type === "session.ready") {
     // #region debug-point direct-ready
-    dbg("direct-ready", { waitingRestart: waitingForSessionRestart, restartBuffered: restartBuffer.length, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)) });
+    dbg("direct-ready", { build: ev.build, waitingRestart: waitingForSessionRestart, restartBuffered: restartBuffer.length, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)) });
     // #endregion
-    setStatus(`TinyASR 运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
+    setStatus(`内置模型运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
     if (recording && waitingForSessionRestart) completeRecognitionRestart();
   } else if (ev.type === "asr.gap") {
-    setStatus(`TinyASR：积压 PCM 超限，已丢弃 ${(Number(ev.droppedAudioSeconds || 0)).toFixed(1)}s 旧音频，继续识别`);
+    setStatus(`内置模型：积压 PCM 超限，已丢弃 ${(Number(ev.droppedAudioSeconds || 0)).toFixed(1)}s 旧音频，继续识别`);
   } else if (ev.type === "asr.state") {
-    setStatus(`TinyASR：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
+    setStatus(`内置模型：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
   } else if (ev.type === "asr.latency") {
-    setStatus(`TinyASR：音频 ${Number(ev.inputAudioSeconds || 0).toFixed(0)}s · 识别积压 ${Number(ev.transcriptBacklogMs || 0).toFixed(0)}ms`);
+    setStatus(`内置模型：音频 ${Number(ev.inputAudioSeconds || 0).toFixed(0)}s · 识别积压 ${Number(ev.transcriptBacklogMs || 0).toFixed(0)}ms`);
   } else if (ev.type === "error") {
-    setStatus(`TinyASR 错误：${ev.error || "未知"}`);
+    setStatus(`内置模型错误：${ev.error || "未知"}`);
   }
 }
 
@@ -3252,6 +3287,7 @@ async function startCapture(automatic = false) {
       type: "SESSION_START",
       scheme: "A",
       sampleRate: ASR_SAMPLE_RATE,
+      lang: asrLang,
     });
 
     recording = true;
@@ -3373,11 +3409,8 @@ function onSeeked() {
   const pos = videoEl.currentTime;
   const boundary = replayBoundary ?? recognizedUntil ?? pos;
   setStatus(`视频跳转 current=${pos.toFixed(2)} boundary=${Number(boundary).toFixed(2)} recognizedUntil=${Number(recognizedUntil).toFixed(2)}`);
-  if (!subtitleDomContainsTime(pos)) {
-    // 从跳转点开始建立新的 80 条内存窗口，播放到窗口末尾后再切换下一组。
-    void loadTranscriptWindowAt(pos);
-    return;
-  }
+  // 识别流处理必须先于显示层：任何跳转都要么暂停喂数（回跳）要么重启会话（前跳），
+  // 否则旧会话继续接收新位置音频，产生复读与时间轴错乱
   if (pos < boundary - 0.5) {
     replayBoundary = boundary;
     pausedRecog = true;
@@ -3386,6 +3419,8 @@ function onSeeked() {
   } else {
     requestRecognitionRestart("跳转至 " + formatTime(pos) + "，等待 ASR 重启后继续识别");
   }
+  // 显示层：跳转点不在当前字幕窗口内时，从跳转点建立新的 80 条内存窗口
+  if (!subtitleDomContainsTime(pos)) void loadTranscriptWindowAt(pos);
 }
 
 function resumeAfterReplayIfNeeded() {
@@ -3462,7 +3497,7 @@ function requestRecognitionRestart(statusText) {
   // 不再挂起 AudioContext：重置窗口内继续采集并缓冲到 restartBuffer，
   // session-reset 后按新时间轴补发，消除音频空洞。
   freezeOpenPartials(); // 固化正在推理的行，不删除
-  port.postMessage({ type: "SESSION_RESTART" });
+  port.postMessage({ type: "SESSION_RESTART", lang: asrLang });
   setStatus(statusText);
 }
 
@@ -3564,8 +3599,9 @@ window.addEventListener("pagehide", () => {
   // 页面离开时释放当前会话的纯文本字幕历史。
   void discardTranscriptSession(transcriptState, "pagehide");
 }, { once: false });
-// 初始化扩展开关和上次选择的方案。
-chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null, rtOverlaySuspended: false }).then((saved) => {
+// 初始化扩展开关、识别语言和上次选择的方案。
+chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null, rtOverlaySuspended: false, rtAsrLang: "en" }).then((saved) => {
+  asrLang = saved.rtAsrLang || "en";
   extensionEnabled = saved.rtExtensionEnabled !== false;
   if (!extensionEnabled) {
     overlaySuppressed = true;
@@ -3585,6 +3621,17 @@ chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null, rtOverlaySusp
 }).catch(() => {});
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
+  // 识别语言变更：进行中的内置模型会话原地重启（固化半句 + 缓冲补发），新语言立即生效。
+  if (changes.rtAsrLang) {
+    const next = changes.rtAsrLang.newValue || "en";
+    if (next !== asrLang) {
+      asrLang = next;
+      if (currentMode === "tinyasr" && recording) {
+        requestRecognitionRestart(`识别语言切换为 ${asrLang}，正在重启字幕会话…`);
+      }
+    }
+    return;
+  }
   // 在某个页面关闭字幕窗后，其他已打开的页面也一并关闭。
   // 反过来（重新打开）不同步：识别会话同一时间只能有一个页面使用，
   // 其他页面若跟着自动开始识别会抢占当前页面的会话，需要各自点悬浮球再打开。

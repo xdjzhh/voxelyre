@@ -7,7 +7,8 @@ const localPorts = new Map();
 // 确保 Worker 存在并返回它；错误时通知所有挂载的 port（content / SW transport）
 function ensureLocalWorker() {
   if (localWorker) return localWorker;
-  const worker = new Worker(chrome.runtime.getURL("local-asr/worker.js"), { type: "module" });
+  // Chrome 对 chrome-extension:// 资源有磁盘缓存且扩展重载不失效：改动后用查询参数换新 URL 强制加载新代码
+  const worker = new Worker(chrome.runtime.getURL("local-asr/worker.js?v=3"), { type: "module" });
   localWorker = worker;
   worker.onmessage = ({ data }) => localPorts.get(data.session)?.postMessage(data);
   worker.onerror = (error) => {
@@ -50,13 +51,25 @@ chrome.runtime.onConnect.addListener((port) => {
   const log = (msg) => {
     try { chrome.runtime.sendMessage({ type: "A_LOG", msg: `[OFFSCREEN] ${msg}` }); } catch (_e) {}
   };
-  log(`TinyASR 直连会话 #${session} 建立`);
+  log(`内置模型直连会话 #${session} 建立`);
 
-  // offscreen 只跑 TinyASR 引擎：engine 字段写死，仅与 worker 的 session.start 控制消息保持约定
-  const startControl = (message) => ({
+  // 语言包安装走 voxelyre.com 的登录鉴权：令牌由 background 持有。offscreen 文档没有
+  // chrome.storage，这里经 runtime 消息向后台索取，随 session.start 下发给 worker
+  const requestAuthToken = () => new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ type: "GET_AUTH_TOKEN" }, (response) => {
+        void chrome.runtime.lastError; // 无接收方时 response 为 undefined，按未登录处理
+        resolve(String(response?.token || ""));
+      });
+    } catch (_e) { resolve(""); }
+  });
+
+  // offscreen 只跑 TinyASR 引擎：engine 字段写死，lang 由 content 侧 rtAsrLang 决定
+  const startControl = (message, auth) => ({
     type: "session.start",
     engine: "tinyasr",
-    language: "en",
+    lang: message.lang || "en",
+    auth,
     encoding: "pcm_s16le",
     sampleRate: Number(message.sampleRate) || 16000,
   });
@@ -67,13 +80,9 @@ chrome.runtime.onConnect.addListener((port) => {
     // 应用层心跳：offscreen 持有 port 无需保活，忽略即可
     if (message.type === "keepalive") return;
 
-    if (message.type === "SESSION_START") {
-      worker.postMessage({ session, control: startControl(message) });
-      return;
-    }
-    if (message.type === "SESSION_RESTART") {
-      // 原地重置：同 session 重发 session.start，worker 释放旧流重建（模型缓存不重载）
-      worker.postMessage({ session, control: startControl(message) });
+    if (message.type === "SESSION_START" || message.type === "SESSION_RESTART") {
+      // SESSION_RESTART 为原地重置：同 session 重发 session.start，worker 释放旧流重建（模型缓存不重载）
+      requestAuthToken().then((auth) => worker.postMessage({ session, control: startControl(message, auth) }));
       return;
     }
     if (message.type === "SESSION_STOP") {
@@ -106,6 +115,6 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     localPorts.delete(session);
     worker.postMessage({ session, disconnect: true });
-    log(`TinyASR 直连会话 #${session} 断开`);
+    log(`内置模型直连会话 #${session} 断开`);
   });
 });

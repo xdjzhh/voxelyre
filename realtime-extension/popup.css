@@ -86,3 +86,22 @@ select.min-select option:checked { color: #245fae; background: #eaf3ff; font-wei
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
 ::-webkit-scrollbar { width: 7px; }
 ::-webkit-scrollbar-thumb { border-radius: 99px; background: #c8dcf3; }
+
+/* 语言选项三态：灰=未开通，转圈=语言包下载/加载中，蓝=可用（内置或已安装） */
+.select-option.lang-closed .select-option-label { color: #a7b3bf; }
+.select-option.lang-closed .select-option-icon { opacity: .45; filter: grayscale(1); }
+.select-option.lang-ready .select-option-label { color: #245fae; }
+.select-option.lang-loading .select-option-label { color: #52657b; }
+.select-option.lang-loading .select-option-label::after {
+  content: "";
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  margin-left: 7px;
+  border: 2px solid #b9d2ee;
+  border-top-color: #245fae;
+  border-radius: 50%;
+  vertical-align: -1px;
+  animation: lang-pack-spin .8s linear infinite;
+}
+@keyframes lang-pack-spin { to { transform: rotate(360deg); } }

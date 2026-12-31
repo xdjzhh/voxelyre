@@ -13,6 +13,11 @@ const SELECT_ICON_SVGS = {
   "qwen-audio-3.1-realtime-flash": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13V11M8 17V7M12 20V4M16 17V7M20 13v-2"></path></svg>',
   "qwen-free": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2Z"></path></svg>',
 };
+// 语言选项统一用地球图标（语言多，逐语言做图标意义不大）
+const LANG_ICON = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M3 12h18M12 3c2.6 2.8 2.6 15.2 0 18M12 3c-2.6 2.8-2.6 15.2 0 18"></path></svg>';
+for (const lang of ["en", "zh-Hans", "zh-Hant", "yue", "ja", "ko", "ru", "uk"]) {
+  SELECT_ICON_SVGS[lang] = LANG_ICON;
+}
 
 function getSelectIcon(value) {
   return SELECT_ICON_SVGS[value] || SELECT_ICON_SVGS.tinyasr;
@@ -53,7 +58,7 @@ function enhanceSelect(select) {
     item.innerHTML = `<span class="select-option-icon">${getSelectIcon(option.value)}</span><span class="select-option-label"></span>`;
     item.querySelector(".select-option-label").textContent = option.textContent;
     item.addEventListener("click", () => {
-      // 同值也派发 change：storage 里没有 rtMode 时（首次安装 / 换 ID 后清空），下拉框默认显示"TinyASR"
+      // 同值也派发 change：storage 里没有 rtMode 时（首次安装 / 换 ID 后清空），下拉框默认显示"内置模型"
       // 但页面并没有在跑任何方案，此时再点同一项必须能启动它，不能因为"值没变"被吞掉。
       select.value = option.value;
       select.dispatchEvent(new Event("change", { bubbles: true }));
@@ -125,7 +130,8 @@ function enhanceSelect(select) {
   sync();
 }
 
-document.querySelectorAll("select.min-select").forEach(enhanceSelect);
+// enhanceSelect 的初始化调用移到了脚本末尾：语言下拉的选项要先按 LANG_TABLE
+// 全量重建，自定义菜单才能拿到全部语言（菜单项只在初始化时构建一次）。
 
 document.addEventListener("pointerdown", (event) => {
   document.querySelectorAll(".min-select-container.is-open").forEach((container) => {
@@ -288,6 +294,169 @@ chrome.storage.local.get({ realtimeTalkModel: "qwen-free" }).then(({ realtimeTal
   }
   syncTalkHint(realtimeTalkModel);
 }).catch(() => {});
+
+// 识别语言下拉的选项重建必须在 enhanceSelect 初始化之前完成——自定义菜单的
+// 选项按钮是初始化时一次性构建的，之后再改 select.options 不会进菜单。
+// 全部 38 个官方语言包的语言/变体都在下拉可选；未随扩展内置的显示灰色「未开通」，
+// 选中后由引擎经 voxelyre.com（/asr/packs/install，带扩展登录令牌）安装到扩展目录再加载。
+// 表与 engine.js 的 LANG_PACKS 保持同步；语言代码照抄官方精确写法
+//（大小写混用：uz-Latn / sr_latn / no-Bokmål），sessionNew 按字符串匹配。
+const LANG_TABLE = [
+  // [代码, 名称, 语言包] —— en-ru-uk 随扩展内置
+  ["en", "英语", "en-ru-uk"], ["ru", "俄语", "en-ru-uk"], ["uk", "乌克兰语", "en-ru-uk"],
+  ["zh-Hans", "中文（简体）", "zh"], ["zh-Hant", "中文（繁体）", "zh"],
+  ["yue", "粤语", "yue"], ["ja", "日语", "ja"],
+  ["ja-Hira", "日语（平假名）", "ja"], ["ja-Kana", "日语（片假名）", "ja"],
+  ["ko", "韩语", "ko"],
+  ["fr", "法语", "fr-de"], ["de", "德语", "fr-de"],
+  ["es", "西班牙语", "en-es-it-pt"], ["it", "意大利语", "en-es-it-pt"], ["pt", "葡萄牙语", "en-es-it-pt"],
+  ["tr", "土耳其语", "tr-az"], ["az", "阿塞拜疆语", "tr-az"],
+  ["pl", "波兰语", "pl-cs-sk"], ["cs", "捷克语", "pl-cs-sk"], ["sk", "斯洛伐克语", "pl-cs-sk"],
+  ["nl", "荷兰语", "nl-sv-no-da-is-af"], ["sv", "瑞典语", "nl-sv-no-da-is-af"],
+  ["no-Bokmål", "挪威语（书面）", "nl-sv-no-da-is-af"], ["no-Nynorsk", "挪威语（新挪威）", "nl-sv-no-da-is-af"],
+  ["da", "丹麦语", "nl-sv-no-da-is-af"], ["is", "冰岛语", "nl-sv-no-da-is-af"], ["af", "南非荷兰语", "nl-sv-no-da-is-af"],
+  ["hu", "匈牙利语", "hu-fi-et"], ["fi", "芬兰语", "hu-fi-et"], ["et", "爱沙尼亚语", "hu-fi-et"],
+  ["ro", "罗马尼亚语", "ro-sq"], ["sq", "阿尔巴尼亚语", "ro-sq"],
+  ["el", "希腊语", "el"], ["ka", "格鲁吉亚语", "ka-hy"], ["hy", "亚美尼亚语", "ka-hy"],
+  ["bg", "保加利亚语", "bg-sr-hr-bs-sl-mk"], ["sr", "塞尔维亚语", "bg-sr-hr-bs-sl-mk"],
+  ["sr_latn", "塞尔维亚语（拉丁）", "bg-sr-hr-bs-sl-mk"], ["hr", "克罗地亚语", "bg-sr-hr-bs-sl-mk"],
+  ["bs", "波斯尼亚语", "bg-sr-hr-bs-sl-mk"], ["sl", "斯洛文尼亚语", "bg-sr-hr-bs-sl-mk"], ["mk", "马其顿语", "bg-sr-hr-bs-sl-mk"],
+  ["lt", "立陶宛语", "lt-lv"], ["lv", "拉脱维亚语", "lt-lv"], ["be", "白俄罗斯语", "be"],
+  ["ar", "阿拉伯语（标准）", "ar"], ["ar-EG", "埃及阿拉伯语", "ar"], ["ar-Levantine", "黎凡特阿拉伯语", "ar"],
+  ["ar-Gulf", "海湾阿拉伯语", "ar"], ["ar-IQ", "伊拉克阿拉伯语", "ar"], ["ar-MA", "摩洛哥阿拉伯语", "ar"],
+  ["ar-DZ", "阿尔及利亚阿拉伯语", "ar"], ["ar-TN", "突尼斯阿拉伯语", "ar"], ["ar-LY", "利比亚阿拉伯语", "ar"],
+  ["ar-SD", "苏丹阿拉伯语", "ar"], ["ar-YE", "也门阿拉伯语", "ar"], ["ar-MR", "毛里塔尼亚阿拉伯语", "ar"],
+  ["he", "希伯来语", "he"],
+  ["fa", "波斯语", "fa"],
+  ["hi", "印地语", "hi-mr-ur"], ["hi-Deva", "印地语（天城体）", "hi-mr-ur"],
+  ["mr", "马拉地语", "hi-mr-ur"], ["mr-Deva", "马拉地语（天城体）", "hi-mr-ur"], ["ur", "乌尔都语", "hi-mr-ur"],
+  ["gu", "古吉拉特语", "gu-bn-pa-si-or-as"], ["bn", "孟加拉语", "bn"],
+  ["pa", "旁遮普语", "gu-bn-pa-si-or-as"], ["si", "僧伽罗语", "gu-bn-pa-si-or-as"],
+  ["or", "奥里亚语", "gu-bn-pa-si-or-as"], ["as", "阿萨姆语", "gu-bn-pa-si-or-as"],
+  ["ta", "泰米尔语", "ta-te-kn-ml"], ["te", "泰卢固语", "ta-te-kn-ml"],
+  ["kn", "卡纳达语", "ta-te-kn-ml"], ["ml", "马拉雅拉姆语", "ta-te-kn-ml"],
+  ["th", "泰语", "th-lo"], ["lo", "老挝语", "th-lo"],
+  ["vi", "越南语", "vi"], ["id", "印尼语", "id-ms"], ["ms", "马来语", "id-ms"],
+  ["km", "高棉语", "en-km"], ["my", "缅甸语", "my"],
+  ["kk", "哈萨克语", "kk-ky"], ["ky", "吉尔吉斯语", "kk-ky"],
+  ["uz-Latn", "乌兹别克语（拉丁）", "uz"], ["uz-Latin-Russian", "乌兹别克语（拉丁俄混）", "uz"], ["uz-Cyrl", "乌兹别克语（西里尔）", "uz"],
+  ["mn", "蒙古语", "mn"], ["tg", "塔吉克语", "tg"], ["tk", "土库曼语", "tk"],
+  ["tt", "塔塔尔语", "tt-ba"], ["ba", "巴什基尔语", "tt-ba"],
+  ["ku-Kurmanji", "库尔德语（库尔曼吉）", "ku"], ["ku-Sorani", "库尔德语（索拉尼）", "ku"],
+  ["am", "阿姆哈拉语", "am"],
+];
+const langSelect = $("langSelect");
+// HTML 里的 8 个选项只是无 JS 时的兜底；有 JS 时按全量表重建
+langSelect.innerHTML = "";
+for (const [code, name, pack] of LANG_TABLE) {
+  const option = document.createElement("option");
+  option.value = code;
+  option.dataset.base = name;
+  option.dataset.pack = pack;
+  option.textContent = name;
+  langSelect.appendChild(option);
+}
+const packState = new Map(); // 语言包 → "open"(可用) | "closed"(未开通) | "loading"(下载/加载中)
+// 探测语言包是否已内置：先 HEAD（零载荷），探测不到时用 GET 拿到响应头即取消正文
+async function packInstalled(pack) {
+  const url = chrome.runtime.getURL(`local-asr/tinyasr/${pack}.tzf.gz`);
+  try {
+    const head = await fetch(url, { method: "HEAD" });
+    if (head.ok) return true;
+  } catch (_e) {}
+  try {
+    const resp = await fetch(url, { cache: "no-store" });
+    resp.body?.cancel();
+    return resp.ok;
+  } catch (_e) {
+    return false;
+  }
+}
+async function probePacks() {
+  if (packState.size) return;
+  await Promise.all(
+    [...new Set(LANG_TABLE.map((row) => row[2]))].map(async (pack) => {
+      packState.set(pack, (await packInstalled(pack)) ? "open" : "closed");
+    })
+  );
+}
+// 把三态刷到原生 option（徽标文案）与自定义菜单项（样式类）
+function refreshLangItems() {
+  const container = langSelect.closest(".min-select-container");
+  for (const option of langSelect.options) {
+    const state = packState.get(option.dataset.pack) || "closed";
+    option.className = state;
+    option.textContent = option.dataset.base
+      + (state === "closed" ? " · 未开通" : state === "loading" ? " · 加载中…" : "");
+    const item = container?.querySelector(`.select-option[data-value="${CSS.escape(option.value)}"]`);
+    if (item) {
+      item.classList.toggle("lang-closed", state === "closed");
+      item.classList.toggle("lang-loading", state === "loading");
+      item.classList.toggle("lang-ready", state === "open");
+      const label = item.querySelector(".select-option-label");
+      if (label) label.textContent = option.textContent;
+    }
+  }
+  langSelect._syncCustomSelect?.(); // 同步 trigger 与当前选中项文案
+}
+function syncLangHint(value) {
+  const row = LANG_TABLE.find((entry) => entry[0] === value);
+  const hint = $("langHint");
+  if (!hint) return;
+  const state = row ? packState.get(row[2]) || "closed" : "closed";
+  const name = row ? row[1] : value;
+  hint.textContent = state === "open"
+    ? `${name} · 可用`
+    : state === "loading"
+      ? `${name} · 正在安装语言包…`
+      : `${name} · 未开通 · 选中后自动安装（需已登录）`;
+}
+// 轮询安装结果：包文件出现 → 蓝色可用；90s 仍无 → 保持灰色并提示
+const packWatchers = new Map();
+function watchPack(pack) {
+  if (packWatchers.has(pack)) return;
+  const started = Date.now();
+  const timer = setInterval(async () => {
+    if (await packInstalled(pack)) {
+      clearInterval(timer);
+      packWatchers.delete(pack);
+      packState.set(pack, "open");
+    } else if (Date.now() - started > 90000) {
+      clearInterval(timer);
+      packWatchers.delete(pack);
+      packState.set(pack, "closed");
+    } else {
+      return;
+    }
+    refreshLangItems();
+    syncLangHint(langSelect.value);
+  }, 1500);
+  packWatchers.set(pack, timer);
+}
+langSelect.onchange = () => {
+  const value = langSelect.value;
+  chrome.storage.local.set({ rtAsrLang: value }).catch(() => {});
+  const row = LANG_TABLE.find((entry) => entry[0] === value);
+  if (row && packState.get(row[2]) === "closed") {
+    packState.set(row[2], "loading");
+    refreshLangItems();
+    watchPack(row[2]); // 引擎收到 storage 变化会自动重装+加载，这里只负责盯安装结果
+  }
+  syncLangHint(value);
+};
+probePacks().then(() => {
+  refreshLangItems();
+  return chrome.storage.local.get({ rtAsrLang: "en" });
+}).then(({ rtAsrLang }) => {
+  if (Array.from(langSelect.options).some((option) => option.value === rtAsrLang)) {
+    langSelect.value = rtAsrLang;
+  }
+  langSelect._syncCustomSelect?.();
+  syncLangHint(langSelect.value);
+}).catch(() => {});
+
+// 语言选项已重建完毕，此时再初始化全部自定义下拉（含菜单项构建）
+document.querySelectorAll("select.min-select").forEach(enhanceSelect);
 
 refresh();
 setInterval(refresh, 1500);

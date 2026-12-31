@@ -1,11 +1,13 @@
 // ASR 网关服务壳。
 //
-// 当前仅提供 /health 健康检查；ASR 功能与模型请求接口为后续扩展点，部署侧路由
-// 经 nginx /asr/ 与 frp asr 隧道接入本服务（docker-compose 入口仍是 cmd/gateway，
-// 构建/运行方式不变）。
+// 提供 /health 健康检查，以及语言包本地分发（/packs、/packs/install）：把
+// packs/tinyasr 目录中的 .tzf.gz 安装到扩展目录，供 TinyASR 按需开通语言。
+// 部署侧路由经 nginx /asr/ 与 frp asr 隧道接入本服务（docker-compose 入口仍是
+// cmd/gateway，构建/运行方式不变）。Docker 部署时语言包源目录随镜像（/packs-src），
+// 安装目标目录为挂载卷。
 //
-// 保留的能力：HTTP 服务生命周期（信号驱动的优雅退出）、config.yaml/环境变量
-// 配置加载、stdout + 文件双路日志。原 /ws 字幕识别 WebSocket 全链路（会话管理、
+// 保留的能力：HTTP 服务生命周期（信号驱动的优雅退出）、环境变量配置加载、
+// stdout + 文件双路日志。原 /ws 字幕识别 WebSocket 全链路（会话管理、
 // 模型车道、PCM 流、字幕事件、心跳保活）与 /asr/stop 已下线；Gateway <-> ASR
 // worker 的 framed TCP 帧协议保留在 internal/wire，作为后续接入的协议基座。
 package main
@@ -25,7 +27,7 @@ import (
 	"syscall"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"asr-golang/internal/packs"
 )
 
 // synchronizedWriter 串行化并发写，避免 stdout + 日志文件多路输出时内容交错。
@@ -40,28 +42,20 @@ func (w *synchronizedWriter) Write(data []byte) (int, error) {
 	return w.w.Write(data)
 }
 
-type yamlConfig struct {
-	Gateway struct {
-		Addr string `yaml:"addr"`
-	} `yaml:"gateway"`
-	Logging struct {
-		File string `yaml:"file"`
-	} `yaml:"logging"`
-}
-
 func main() {
-	if err := loadYAMLConfig(); err != nil {
-		log.Fatalf("[ASR_CONFIG] load failed: %v", err)
-	}
 	closeLogs, err := setupLogging()
 	if err != nil {
 		log.Fatalf("[ASR_CONFIG] log setup failed: %v", err)
 	}
 	defer closeLogs()
-	log.Printf("[ASR_CONFIG] loaded config=%s log=%s", configFilePath(), getenv("ASR_LOG_FILE", filepath.Join("logs", "asr-golang.log")))
+	log.Printf("[ASR_CONFIG] log=%s", getenv("ASR_LOG_FILE", filepath.Join("logs", "asr-golang.log")))
 
 	listen := getenv("ASR_GOLANG_ADDR", "127.0.0.1:8765")
-	server := &http.Server{Addr: listen, Handler: newMux(), ReadHeaderTimeout: 10 * time.Second}
+	mux, err := newMux()
+	if err != nil {
+		log.Fatalf("[ASR_GOLANG] mux setup failed: %v", err)
+	}
+	server := &http.Server{Addr: listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("[ASR_GOLANG] listen=%s", listen)
 	serverErr := make(chan error, 1)
 	go func() {
@@ -84,14 +78,21 @@ func main() {
 	}
 }
 
-// newMux 返回服务的全部路由；当前仅 /health（供 docker-compose healthcheck 与
-// nginx 探活），后续 ASR/模型请求接口在此登记。
-func newMux() *http.ServeMux {
+// newMux 返回服务的全部路由：/health（探活）、/packs 与 /packs/install（语言包
+// 本地分发：列出仓库内语言包 / 安装到扩展目录）。语言包目录未配置或不可用时
+// 仅告警并跳过 /packs 路由，/health 等基础能力不受影响。
+func newMux() (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
-	return mux
+	packSvc, err := packs.New(getenv("ASR_PACKS_SOURCE_DIR", ""), getenv("ASR_PACKS_DEST_DIR", ""))
+	if err != nil {
+		log.Printf("[ASR_GOLANG] packs disabled: %v", err)
+		return mux, nil
+	}
+	packSvc.Register(mux, log.Printf)
+	return mux, nil
 }
 
 func getenv(key, fallback string) string {
@@ -99,34 +100,6 @@ func getenv(key, fallback string) string {
 		return value
 	}
 	return fallback
-}
-
-// loadYAMLConfig 读取 config.yaml（路径可用 ASR_CONFIG_FILE 覆盖，默认工作目录
-// 下的 config.yaml），文件不存在视为无配置。已下线 ASR 功能的字段不再解析。
-func loadYAMLConfig() error {
-	path := configFilePath()
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var cfg yamlConfig
-	if err := yaml.Unmarshal(data, &cfg); err != nil {
-		return err
-	}
-	setEnvIfMissing("ASR_GOLANG_ADDR", cfg.Gateway.Addr)
-	setEnvIfMissing("ASR_LOG_FILE", cfg.Logging.File)
-	return nil
-}
-
-func configFilePath() string {
-	path := strings.TrimSpace(os.Getenv("ASR_CONFIG_FILE"))
-	if path == "" {
-		return "config.yaml"
-	}
-	return path
 }
 
 // setupLogging 把标准日志同时写到 stdout 与 ASR_LOG_FILE（默认 logs/asr-golang.log），
@@ -146,11 +119,4 @@ func setupLogging() (func(), error) {
 	log.SetOutput(&synchronizedWriter{w: io.MultiWriter(os.Stdout, file)})
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
 	return func() { _ = file.Close() }, nil
-}
-
-func setEnvIfMissing(key, value string) {
-	if strings.TrimSpace(value) == "" || strings.TrimSpace(os.Getenv(key)) != "" {
-		return
-	}
-	_ = os.Setenv(key, value)
 }

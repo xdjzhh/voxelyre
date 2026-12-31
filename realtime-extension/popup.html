@@ -31,6 +31,29 @@
       </div>
     </header>
 
+    <section class="note-card lang-card">
+      <div class="card-heading compact">
+        <div>
+          <span class="card-kicker">识别语言</span>
+          <strong>选择识别语言</strong>
+        </div>
+        <span class="talk-mark" aria-hidden="true">文</span>
+      </div>
+      <div class="min-select-container lang-select-container">
+        <select id="langSelect" class="min-select" aria-label="识别语言">
+          <option value="en">英语</option>
+          <option value="zh-Hans">中文（简体）</option>
+          <option value="zh-Hant">中文（繁体）</option>
+          <option value="yue">粤语</option>
+          <option value="ja">日语</option>
+          <option value="ko">韩语</option>
+          <option value="ru">俄语</option>
+          <option value="uk">乌克兰语</option>
+        </select>
+      </div>
+      <div id="langHint" class="realtime-talk-hint">英语 · 内置语言包</div>
+    </section>
+
     <section class="note-card mode-card">
       <div class="card-heading">
         <div>
@@ -42,7 +65,7 @@
       <div class="mode-row">
         <div class="min-select-container mode-select-container">
           <select id="modeSelect" class="min-select" aria-label="识别方案">
-            <option value="tinyasr">TinyASR</option>
+            <option value="tinyasr">内置模型</option>
             <option value="web">网站字幕</option>
           </select>
         </div>

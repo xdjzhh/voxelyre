@@ -3,28 +3,18 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile
-    image: asr-golang:gpu
+    image: asr-golang:2.0
     container_name: asr-golang
     env_file: .env
     ports:
       - "8765:8765"
     volumes:
-      - ./models/sherpa-onnx-streaming-zipformer-en-2023-06-26:/models/asr:ro
-      - ./models/sherpa-onnx-online-punct-en-2024-08-06:/models/punct:ro
-      - ./models/sherpa-onnx-moonshine-base-en-int8:/models/moonshine-offline:ro
       - ./logs:/app/logs
-    gpus: all
+      # 语言包安装目标：扩展目录（源已随镜像打在 /packs-src）
+      - ../realtime-extension/local-asr/tinyasr:/packs-dest
+    environment:
+      ASR_PACKS_DEST_DIR: /packs-dest
     restart: unless-stopped
-    # 按 3 个 worker × 8 路 = 24 路 GPU 并发设的上限：空闲时每个 worker 约 1.2GB 常驻，
-    # 24 路满载下的增量未实测，内存上限取 8GB 留足余量（超限被 OOM 杀掉会连带该 worker 的 8 路）。
-    # CPU 给 12/16 核，其余留给 nginx 和其他容器。上限只在打满时才生效。
-    deploy:
-      resources:
-        limits:
-          cpus: "12"
-          memory: 8g
-        reservations:
-          memory: 4g
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8765/health"]
       interval: 30s
