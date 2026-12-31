@@ -42,13 +42,12 @@
       <div class="mode-row">
         <div class="min-select-container mode-select-container">
           <select id="modeSelect" class="min-select" aria-label="识别方案">
-            <option value="local">内置模型</option>
-            <option value="ws">远程 WS</option>
+            <option value="tinyasr">TinyASR</option>
             <option value="web">网站字幕</option>
           </select>
         </div>
       </div>
-      <div class="mode-hint">三种方案互斥，切换时会关闭旧流并建立新的字幕会话</div>
+      <div class="mode-hint">两种方案互斥，切换时会关闭旧流并建立新的字幕会话</div>
       <div class="mode-status-row">
         <div class="mode-status-label">
           <span id="modeStatusDot" class="connection-dot error"></span>

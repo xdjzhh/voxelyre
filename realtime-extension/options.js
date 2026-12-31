@@ -44,9 +44,11 @@ $("openReview").addEventListener("click", () => showPanel("section-review"));
 $("topAccount").addEventListener("click", () => showPanel("section-account"));
 
 // ---------- 字幕识别 ----------
-chrome.storage.local.get({ rtMode: null, asrUrl: globalThis.VOXELYRE_ASR_WS }).then(({ rtMode, asrUrl }) => {
-  if (["local", "ws", "web"].includes(rtMode)) $("rtMode").value = rtMode;
-  $("asr").value = asrUrl || "";
+chrome.storage.local.get({ rtMode: null }).then(({ rtMode }) => {
+  // 旧版本 rtMode 存的是 "local"（内置 zipformer）/"ws"（远程 WS），均已并入 TinyASR
+  const mode = rtMode === "tinyasr" || rtMode === "web" ? rtMode
+    : (rtMode === "local" || rtMode === "ws") ? "tinyasr" : null;
+  if (mode) $("rtMode").value = mode;
 });
 
 $("rtMode").addEventListener("change", async () => {
@@ -56,17 +58,6 @@ $("rtMode").addEventListener("change", async () => {
   const tabs = await chrome.tabs.query({ url: siteTabUrls }).catch(() => []);
   for (const tab of tabs) chrome.tabs.sendMessage(tab.id, { type: "ACTIVATE_MODE", mode }).catch(() => {});
   showStatus("asrStatus", "字幕来源已切换");
-});
-
-$("saveAsr").addEventListener("click", async () => {
-  const url = $("asr").value.trim();
-  if (!/^wss?:\/\//i.test(url)) {
-    showStatus("asrStatus", "请输入 ws:// 或 wss:// 地址", false);
-    return;
-  }
-  await chrome.storage.local.set({ asrUrl: url });
-  chrome.runtime.sendMessage({ type: "SET_ASR", url });
-  showStatus("asrStatus", "已保存，下次会话生效");
 });
 
 // ---------- 收藏文件 ----------

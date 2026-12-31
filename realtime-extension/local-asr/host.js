@@ -1,4 +1,4 @@
-// 内置方案宿主：只用扩展内置的模型在本机识别，不连接任何服务器。
+// TinyASR 方案宿主：识别全部在本机 Worker 内完成，不连接任何服务器。
 // 每个 content port 对应 Worker 里的一个会话。
 let localWorker;
 let nextSession = 0;
@@ -11,8 +11,15 @@ function ensureLocalWorker() {
   localWorker = worker;
   worker.onmessage = ({ data }) => localPorts.get(data.session)?.postMessage(data);
   worker.onerror = (error) => {
+    // module worker 在模块图加载/求值阶段失败时 ErrorEvent 往往没有 message，
+    // 把 filename/lineno/error 一起带上，否则只会看到一句"启动失败"无法定位
+    const detail = [
+      error.message, error.filename && `${error.filename.split("/").pop()}:${error.lineno}:${error.colno}`,
+      error.error && (error.error.stack || String(error.error)),
+    ].filter(Boolean).join(" | ") || "内置 ASR Worker 启动失败";
+    console.error("[local-asr] worker error", error);
     for (const client of localPorts.values()) {
-      client.postMessage({ event: { type: "error", error: error.message || "内置 ASR Worker 启动失败" } });
+      client.postMessage({ event: { type: "error", error: detail } });
       client.disconnect();
     }
     localPorts.clear();
@@ -59,11 +66,12 @@ chrome.runtime.onConnect.addListener((port) => {
   const log = (msg) => {
     try { chrome.runtime.sendMessage({ type: "A_LOG", msg: `[OFFSCREEN] ${msg}` }); } catch (_e) {}
   };
-  log(`内置直连会话 #${session} 建立`);
+  log(`TinyASR 直连会话 #${session} 建立`);
 
+  // offscreen 只跑 TinyASR 引擎：engine 字段写死，仅与 worker 的 session.start 控制消息保持约定
   const startControl = (message) => ({
     type: "session.start",
-    engine: "zipformer",
+    engine: "tinyasr",
     language: "en",
     encoding: "pcm_s16le",
     sampleRate: Number(message.sampleRate) || 16000,
@@ -114,6 +122,6 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onDisconnect.addListener(() => {
     localPorts.delete(session);
     worker.postMessage({ session, disconnect: true });
-    log(`内置直连会话 #${session} 断开`);
+    log(`TinyASR 直连会话 #${session} 断开`);
   });
 });

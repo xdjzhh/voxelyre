@@ -111,23 +111,12 @@
         <div class="row">
           <div class="row-text">
             <label for="rtMode">字幕来源</label>
-            <p>三种方案互斥，切换时会关闭旧流并建立新的字幕会话。</p>
+            <p>两种方案互斥，切换时会关闭旧流并建立新的字幕会话。</p>
           </div>
           <select id="rtMode" class="control-select" aria-label="字幕来源">
-            <option value="local">内置模型</option>
-            <option value="ws">远程 WS</option>
+            <option value="tinyasr">TinyASR</option>
             <option value="web">网站字幕</option>
           </select>
-        </div>
-        <div class="row row-stack">
-          <div class="row-text">
-            <label for="asr">远程 ASR 地址</label>
-            <p>仅“远程 WS”方案使用，保存后应用到下一次 ASR 会话。例如：<code>ws://127.0.0.1/asr/ws</code></p>
-          </div>
-          <div class="control-group">
-            <input id="asr" class="control-input" type="url" placeholder="ws://127.0.0.1/asr/ws" spellcheck="false">
-            <button id="saveAsr" class="primary-button" type="button">保存</button>
-          </div>
         </div>
         <p id="asrStatus" class="row-status" role="status"></p>
       </section>

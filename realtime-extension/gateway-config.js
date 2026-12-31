@@ -17,7 +17,6 @@
   globalThis.VOXELYRE_GATEWAY_HTTP_BASE = origin.http;
   // 账号站点（登录页 / 注册 / 管理 / API）与网关同源，由 nginx 转给鉴权服务
   globalThis.VOXELYRE_AUTH_ORIGIN = origin.http;
-  globalThis.VOXELYRE_ASR_WS = `${origin.ws}/asr/ws`;
   globalThis.VOXELYRE_REALTIME_TALK_WS = `${origin.ws}/realtime/ws`;
   // LanguageResources 查词接口，经 Nginx 的 /languageResource/ 前缀暴露。
   globalThis.VOXELYRE_DICT_API = `${origin.http}/languageResource/api`;

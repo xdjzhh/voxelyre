@@ -1,19 +1,14 @@
 // MV3 后台 service worker：
 importScripts("gateway-config.js");
 
-// 接收页面 AudioWorklet 的 PCM，经 Nginx 网关连接 ASR；内置方案的数据面经 offscreen 中的识别 Worker 处理。
+// 后台不再承载字幕 ASR 数据面：TinyASR 由 content 直连 offscreen 里的识别 Worker。
+// 这里只保留口语练习（realtime talk）、账号认证、收藏、查词与网站字幕代抓等职责。
 
-importScripts("local-asr/transport.js");
 importScripts("favorites-sync.js");
 
-const DEFAULT_ASR_WS = globalThis.VOXELYRE_ASR_WS;
 const DEFAULT_REALTIME_TALK_WS = globalThis.VOXELYRE_REALTIME_TALK_WS;
 const DICT_API_BASE = globalThis.VOXELYRE_DICT_API;
 const DICTVOICE_URL = globalThis.VOXELYRE_DICTVOICE_URL;
-const LEGACY_ASR_WS_URLS = new Set([
-  "ws://127.0.0.1:8765/ws",
-  "ws://localhost:8765/ws",
-]);
 
 // ---------- 账号认证 ----------
 // 登录地址和 API 基地址来自 gateway-config.js 的环境开关（VOXELYRE_ENV），与网关同源。
@@ -99,29 +94,6 @@ async function withAccessToken(url) {
   const state = await currentAuthState();
   if (!state?.token) return url;
   return `${url}${url.includes("?") ? "&" : "?"}access_token=${encodeURIComponent(state.token)}`;
-}
-
-// 访问令牌有效期 30 分钟；WS 握手层的 401 对 WebSocket 不可见（只会 onclose 1006），
-// 所以建连前必须主动检查过期并用 refresh token 换新，否则重连会拿同一个过期令牌无限 401。
-const ACCESS_TOKEN_SKEW_MS = 60 * 1000;
-
-function tokenExpiresAt(token) {
-  try {
-    const payload = JSON.parse(atob(token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/")));
-    return payload.exp ? Number(payload.exp) * 1000 : 0;
-  } catch (_error) {
-    return 0;
-  }
-}
-
-async function ensureAccessTokenFresh() {
-  const state = await currentAuthState();
-  if (!state?.token) return; // 未登录，交给服务端 401 走原有流程
-  const expiresAt = tokenExpiresAt(state.token);
-  if (expiresAt && expiresAt - Date.now() > ACCESS_TOKEN_SKEW_MS) return;
-  // 已过期或不足 60 秒：刷新接口只认 refresh token，不看 access token 是否过期
-  const next = await refreshAuthState(true);
-  if (!next) throw new Error("登录已过期，请到设置页重新登录");
 }
 
 async function writeAuthState(next) {
@@ -336,38 +308,8 @@ async function openAuthLoginTab() {
   return tab?.id ?? null;
 }
 
-let stats = { A: { chunks: 0, bytes: 0 }, B: { chunks: 0, bytes: 0 } };
 let logs = [];
-let asrMap = {};
-let asrTexts = [];
-
-let ws = null;
-let wsUrl = "";
-let wsReadyPromise = null;
-let wsReadyResolve = null;
-let wsReadyReject = null;
-let wsGeneration = 0;
-let intentionalClose = false;
-let wsIsLocal = false; // 当前 ASR 连接是否为内置本地模式（用于切换方案时校验复用）
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-let pcmReady = false;
-let pcmSampleRate = null;
-
-let activeScheme = null;
-let activePort = null;
-let activeTabId = null;
-let activeAsrSessionId = null;
-let sessionConfig = null;
-let asrState = "idle";
 let autoScrollEnabled = true;
-let restartPromise = null;
-// 原地流重置标记：session.start 已在现有 WS 上重发，等待 session.ready 后广播 session-reset
-let pendingRestartReset = false;
-// 方案3：port 断开不再立即销毁 ASR 会话，进入宽限期等待同一标签页重连。
-// 宽限期内 WS/engine 流保持原样，重连后 ensureWS 会直接复用现有连接。
-const PORT_GRACE_MS = 16000;
-let portGraceTimer = null;
 
 // realtime-talk 使用与 ASR 相同的后台连接所有权模型。
 let realtimeTalkWs = null;
@@ -537,9 +479,6 @@ function addLog(message) {
   const line = `[EXT ${t}] ${message}`;
   logs.push(line);
   if (logs.length > 200) logs.shift();
-  if (ws && ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify({ type: "client.log", message: line }));
-  }
 }
 
 function sendToTab(tabId, message) {
@@ -549,506 +488,11 @@ function sendToTab(tabId, message) {
   });
 }
 
-function broadcast(message, tabId = activeTabId) {
-  // 只发给产生 PCM 的标签页，避免多个视频页互相串字幕。
-  sendToTab(tabId, message);
-}
-
-// ---------- 方案3：port 断开宽限期 ----------
-function clearPortGrace() {
-  if (portGraceTimer) {
-    clearTimeout(portGraceTimer);
-    portGraceTimer = null;
-  }
-}
-
-function expireSessionAfterGrace() {
-  // 宽限期内同一标签页未重连，才真正销毁 ASR 会话（关 WS、停 engine 流）。
-  clearPortGrace();
-  portGraceTimer = setTimeout(() => {
-    portGraceTimer = null;
-    if (activePort) return; // 已有新端口接管
-    if (!activeScheme) return;
-    addLog("端口宽限期结束仍未重连，销毁 ASR 会话");
-    stopAsrSession("port-disconnect-expired").finally(() => {
-      activeScheme = null;
-      activeTabId = null;
-      sessionConfig = null;
-    });
-  }, PORT_GRACE_MS);
-}
-
-function setAsrState(state, detail = "") {
-  asrState = state;
-  const text = detail || state;
-  addLog(`ASR 状态: ${state}${detail ? ` (${detail})` : ""}`);
-  broadcast({ type: "ASR_STATUS", state, text });
-}
-
-async function getAsrUrl() {
-  const result = await chrome.storage.local.get("asrUrl");
-  const storedUrl = String(result.asrUrl || "").trim();
-  if (!storedUrl || LEGACY_ASR_WS_URLS.has(storedUrl)) {
-    if (storedUrl) await chrome.storage.local.set({ asrUrl: DEFAULT_ASR_WS });
-    return DEFAULT_ASR_WS;
-  }
-  return storedUrl;
-}
-
-function wsSendJson(value) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(value));
-}
-
 function b64ToBuf(base64) {
   const value = atob(base64);
   const bytes = new Uint8Array(value.length);
   for (let i = 0; i < value.length; i += 1) bytes[i] = value.charCodeAt(i);
   return bytes.buffer;
-}
-
-function rejectWsReady(error) {
-  if (wsReadyReject) wsReadyReject(error);
-  wsReadyPromise = null;
-  wsReadyResolve = null;
-  wsReadyReject = null;
-}
-
-function resolveWsReady() {
-  if (wsReadyResolve) wsReadyResolve();
-  wsReadyPromise = null;
-  wsReadyResolve = null;
-  wsReadyReject = null;
-}
-
-function scheduleReconnect() {
-  if (reconnectTimer || !activeScheme || !sessionConfig) return;
-  reconnectAttempts += 1;
-  const delay = Math.min(1000 * (2 ** Math.min(reconnectAttempts - 1, 4)), 10000);
-  setAsrState("reconnecting", `${delay}ms 后重连`);
-  reconnectTimer = setTimeout(() => {
-    reconnectTimer = null;
-    ensureWS(sessionConfig).catch((error) => {
-      addLog(`ASR 重连失败: ${error.message || error}`);
-      if (!error.authExpired) scheduleReconnect();
-    });
-  }, delay);
-}
-
-async function ensureWS(config = sessionConfig) {
-  if (!config || !activeScheme) throw new Error("没有活动 ASR 会话");
-  if (ws && ws.readyState === WebSocket.OPEN && asrState === "running") {
-    // 宽限期复用现有连接前必须校验模式：内置 <-> 远程WS 切换后旧连接不能复用
-    const { asrMode } = await config.settings;
-    if ((asrMode === "local") === wsIsLocal) return;
-    addLog(`ASR 模式已切换（${wsIsLocal ? "内置" : "远程WS"} → ${asrMode === "local" ? "内置" : "远程WS"}），重建连接`);
-  }
-  // OPEN 但尚未收到 session.ready 时也必须复用原 Promise，不能再创建第二条连接。
-  if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN) && wsReadyPromise) {
-    return wsReadyPromise;
-  }
-
-  if (ws) {
-    intentionalClose = true;
-    try { ws.close(1000, "reconnect"); } catch (_error) {}
-    ws = null;
-  }
-
-  setAsrState("connecting");
-  const { asrMode } = await config.settings;
-  // 内置模式只用内置模型，不走 WebSocket
-  const local = asrMode === "local";
-  wsIsLocal = local;
-  wsUrl = local ? "内置 Zipformer EN INT8" : await getAsrUrl();
-  if (local) await ensureOffscreen();
-  if (config !== sessionConfig) throw new Error("ASR 会话已结束");
-  if (!local) {
-    try {
-      await ensureAccessTokenFresh();
-    } catch (error) {
-      // refresh token 也被拒（30 天 / 被重用 / 网页端退出吊销）= 真正登出：停掉会话，不再无限重连
-      await stopAsrSession("auth-expired");
-      broadcast({ type: "ASR_STATUS", state: "error", text: "登录已过期，请到设置页重新登录后再开启字幕" });
-      error.authExpired = true;
-      throw error;
-    }
-  }
-  addLog(`连接 ASR: ${wsUrl}`);
-  setAsrState("connecting", wsUrl);
-  intentionalClose = false;
-  wsReadyPromise = new Promise((resolve, reject) => {
-    wsReadyResolve = resolve;
-    wsReadyReject = reject;
-  });
-
-  const generation = ++wsGeneration;
-  addLog(`创建 ASR ${local ? "Worker" : "WebSocket"} #${generation}`);
-  const socket = local ? new LocalAsrTransport() : new WebSocket(await withAccessToken(wsUrl));
-  pcmReady = false;
-  ws = socket;
-  socket.binaryType = "arraybuffer";
-
-  socket.onopen = () => {
-    if (ws !== socket) return;
-    addLog("ASR 已连接，发送 session.start");
-    setAsrState("connected");
-    pcmSampleRate = config.sampleRate;
-    wsSendJson({
-      type: "session.start",
-      engine: "zipformer",
-      language: "en",
-      encoding: "pcm_s16le",
-      sampleRate: config.sampleRate,
-      correction: config.correction === true,
-    });
-  };
-
-  socket.onmessage = (event) => {
-    if (ws !== socket) return;
-    let message;
-    try {
-      message = JSON.parse(event.data);
-    } catch (_error) {
-      addLog("ASR 返回了无效 JSON");
-      return;
-    }
-    if (message.type === "session.ready") {
-      activeAsrSessionId = message.sessionId || null;
-      pcmReady = true;
-      // generation > 1 说明不是首次连接：包括 scheduleReconnect、pcm 触发的
-      // ensureWS 重建（reconnectAttempts 仍为 0）等所有非首次路径，
-      // worker/engine 会话已重建（音频秒归零），必须通知 content 重锚时间轴。
-      const wasReconnect = reconnectAttempts > 0 || generation > 1;
-      const wasRestart = pendingRestartReset;
-      pendingRestartReset = false;
-      reconnectAttempts = 0;
-      setAsrState("running", `输入 ${message.inputSampleRate || config.sampleRate}Hz → ASR ${message.sampleRate || 16000}Hz`);
-      if (wasReconnect || wasRestart) {
-        broadcast({
-          type: "ASR_STATUS",
-          state: "session-reset",
-          text: wasRestart ? "ASR 流已原地重置，按当前视频时间重新建立字幕时间轴" : "ASR 已重连，按当前视频时间重新建立字幕时间轴",
-        });
-      }
-      resolveWsReady();
-      return;
-    }
-    if (message.type === "asr.state") {
-      setAsrState(message.state || "unknown", message.detail || "");
-      return;
-    }
-    if (message.type === "asr.session-reset") {
-      addLog(`实时 ASR watchdog 重置流：${message.reason || "unknown"} #${message.restartCount || 0}`);
-      broadcast({
-        type: "ASR_STATUS",
-        state: "session-reset",
-        text: "实时识别流发生积压，已自动重置并继续识别",
-      });
-      return;
-    }
-    if (message.type === "asr.latency") {
-      const wallOffset = Number(message.wallOffsetMs ?? message.serverLagMs ?? 0);
-      const captureAge = Number(message.captureAgeMs || 0);
-      const pushMs = Number(message.pushMs ?? message.inferenceMs ?? 0);
-      const backlog = Number(message.transcriptBacklogMs || 0);
-      const eventAge = Number(message.transcriptEventAgeMs || 0);
-      const eventCount = Number(message.transcriptEventCount || 0);
-      const passMs = Number(message.lastPassMs || 0);
-      const passCount = Number(message.passCount || 0);
-      const text = `ASR：时钟偏移 ${wallOffset >= 0 ? "+" : ""}${wallOffset.toFixed(0)}ms · 音频到达 ${captureAge.toFixed(0)}ms · 入队 ${pushMs.toFixed(0)}ms · 模型pass ${passMs.toFixed(0)}ms（${passCount}）· 识别积压 ${backlog.toFixed(0)}ms · 事件距今 ${eventAge.toFixed(0)}ms（${eventCount}）`;
-      addLog(text);
-      broadcast({ type: "ASR_STATUS", state: "latency", text });
-      return;
-    }
-    if (message.type === "asr.gap") {
-      const dropped = Number(message.droppedAudioSeconds || 0);
-      const text = `ASR 当前 stream 已丢弃 ${(dropped || 0).toFixed(1)}s 落后 PCM，并已在服务端重置该 stream`;
-      addLog(text);
-      broadcast({ type: "ASR_STATUS", state: "asr-gap", text });
-      return;
-    }
-    if (message.type === "asr.correction") {
-      const text = `修正队列：${message.event || "event"} · 丢弃 ${message.dropped || 0} · 保留 ${message.kept || 0} · 延迟 ${Number(message.lagMs || 0).toFixed(0)}ms`;
-      addLog(text);
-      broadcast({ type: "ASR_STATUS", state: "correction", text });
-      return;
-    }
-    if (message.type === "subtitle.partial" || message.type === "subtitle.final" || message.type === "subtitle.revise") {
-      if (message.type === "subtitle.revise") {
-        addLog(`字幕修正 segment=${message.segmentId ?? "?"} inference=${Number(message.correctionInferenceMs || 0).toFixed(0)}ms lag=${Number(message.correctionLagMs || 0).toFixed(0)}ms`);
-      }
-      broadcast({ type: "SUBTITLE", line: message });
-      if (message.text && message.segmentId !== undefined) {
-        const tag = message.type === "subtitle.revise" ? "✓ " : (message.type === "subtitle.final" ? "↻ " : "… ");
-        asrMap[message.segmentId] = tag + message.text;
-        asrTexts = Object.values(asrMap);
-        if (asrTexts.length > 120) {
-          asrTexts = asrTexts.slice(-60);
-          asrMap = {};
-          asrTexts.forEach((text, index) => { asrMap[`keep${index}`] = text; });
-        }
-      }
-      return;
-    }
-    if (message.type === "error") {
-      // 原地重置被服务端拒绝：清除标记，避免之后新连接的 session.ready 被误判为重置完成
-      pendingRestartReset = false;
-      addLog(`ASR 错误: ${message.error || "未知错误"}`);
-      broadcast({ type: "ASR_STATUS", state: "error", text: message.error || "ASR 错误" });
-      if (wsReadyReject) rejectWsReady(new Error(message.error || "ASR 错误"));
-    }
-  };
-
-  socket.onerror = () => {
-    if (ws !== socket) return;
-    addLog("ASR WebSocket 错误");
-    if (wsReadyReject) rejectWsReady(new Error("ASR WebSocket 连接失败"));
-  };
-
-  socket.onclose = (event) => {
-    if (ws !== socket) return;
-    ws = null;
-    activeAsrSessionId = null;
-    addLog(`ASR WebSocket close code=${event.code} reason=${event.reason || "none"} intentional=${intentionalClose}`);
-    const wasIntentional = intentionalClose;
-    intentionalClose = false;
-    if (wsReadyReject) rejectWsReady(new Error(`ASR WebSocket 已关闭 (${event.code})`));
-    // 新 WebSocket 会话的时间轴从当前首帧重新建立，不能把旧会话的音频块补发过去。
-    if (wasIntentional || !activeScheme) {
-      setAsrState(activeScheme ? "connecting" : "idle");
-    } else {
-    addLog(`ASR WebSocket #${generation} 断开 (${event.code})`);
-      scheduleReconnect();
-    }
-  };
-
-  return wsReadyPromise;
-}
-
-async function stopAsrSession(reason = "stop") {
-  clearPortGrace(); // 显式停止时取消未决的宽限期计时
-  pendingRestartReset = false;
-  addLog(`ASR 会话停止 reason=${reason} ws=${ws ? ws.readyState : "none"}`);
-  if (reconnectTimer) {
-    clearTimeout(reconnectTimer);
-    reconnectTimer = null;
-  }
-  if (ws) {
-    if (ws.readyState === WebSocket.OPEN) {
-      if (reason === "restart" || ws instanceof LocalAsrTransport) {
-        const socket = ws;
-        intentionalClose = true;
-        // 等服务端释放旧会话，避免新连接被单会话限制拒绝。
-        const closed = new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
-        wsSendJson({ type: "session.stop", reason });
-        await closed;
-      } else {
-        wsSendJson({ type: "session.stop", reason });
-        await new Promise((resolve) => setTimeout(resolve, 600));
-      }
-    }
-    if (ws) {
-      intentionalClose = true;
-      try { ws.close(1000, reason); } catch (_error) {}
-    }
-  }
-  ws = null;
-  activeAsrSessionId = null;
-  rejectWsReady(new Error(`ASR 会话已停止: ${reason}`));
-  setAsrState("stopped", reason);
-}
-
-function restartAsrSession() {
-  if (restartPromise) return restartPromise;
-  if (!activeScheme || !sessionConfig) return Promise.resolve();
-  const task = (async () => {
-    // 首选原地重置：WS 保持长连接，直接在现有连接上重发 session.start，
-    // 服务端会先停旧流再重建（session.reset 保持连接）并回 session.ready。
-    if (ws && ws.readyState === WebSocket.OPEN && pcmReady) {
-      addLog("ASR 流原地重置（保持长连接）SESSION_RESTART");
-      pendingRestartReset = true;
-      wsSendJson({
-        type: "session.start",
-        engine: "zipformer",
-        language: "en",
-        encoding: "pcm_s16le",
-        sampleRate: sessionConfig.sampleRate,
-        correction: sessionConfig.correction === true,
-      });
-      return;
-    }
-    addLog("ASR 会话重启开始 SESSION_RESTART（WS 不可用，回退重建）");
-    await stopAsrSession("restart");
-    setAsrState("reconnecting", "会话重置");
-    try {
-      await ensureWS(sessionConfig);
-      addLog("ASR 会话重启完成 session.ready");
-      broadcast({
-        type: "ASR_STATUS",
-        state: "session-reset",
-        text: "ASR 会话已重新建立",
-      });
-    } catch (error) {
-      addLog(`ASR 会话重启失败: ${error.message || error}`);
-      scheduleReconnect();
-    }
-  })();
-  restartPromise = task;
-  task.then(
-    () => { if (restartPromise === task) restartPromise = null; },
-    () => { if (restartPromise === task) restartPromise = null; },
-  );
-  return task;
-}
-
-// 会话生命周期操作串行队列：方案切换时旧 port 的 SESSION_STOP 与新 port 的
-// SESSION_START 可能毫秒级先后到达（跨 port 无顺序保证），不串行会导致：
-// 1) 新会话在旧会话拆除期间被误判 busy；2) 在服务端旧会话未释放时抢连被拒。
-let sessionOpChain = Promise.resolve();
-function serializeSessionOp(task) {
-  const run = sessionOpChain.then(task, task);
-  sessionOpChain = run.then(() => {}, () => {});
-  return run;
-}
-
-async function handlePortMessage(port, scheme, message) {
-  if (!message || !message.type) return;
-
-  // 方案2：应用层心跳，仅用于保持 service worker 存活，无需处理。
-  if (message.type === "keepalive") return;
-
-  if (message.type === "SESSION_START") {
-    await serializeSessionOp(async () => {
-      const forceNew = message.forceNew === true;
-      if (forceNew && (activeScheme || ws || activePort)) {
-        const replacedTabId = activeTabId;
-        activePort = null;
-        activeScheme = null;
-        activeTabId = null;
-        sessionConfig = null;
-        clearPortGrace();
-        addLog(`${scheme} 手动接管，强制关闭旧 ASR WS`);
-        await stopAsrSession("force-new");
-        if (Number.isInteger(replacedTabId) && replacedTabId !== port.sender?.tab?.id) {
-          sendToTab(replacedTabId, {
-            type: "ASR_STATUS",
-            state: "stopped",
-            text: "ASR 已被新会话接管，旧的 WS 已关闭",
-          });
-        }
-      }
-      if (activePort && activePort !== port) {
-        const newTabId = port.sender?.tab?.id;
-        const sameTab = activeTabId !== null && Number.isInteger(newTabId) && newTabId === activeTabId;
-        if (!sameTab) {
-          addLog(`${scheme} 会话被拒绝：标签页 ${activeTabId ?? "未知"} 已占用 ASR`);
-          if (newTabId !== undefined) {
-            sendToTab(newTabId, {
-              type: "ASR_STATUS",
-              state: "busy",
-              text: "已有其他视频标签页正在使用实时字幕",
-            });
-          }
-          return;
-        }
-        // 同一标签页的方案切换：拆除旧会话后接管，
-        // 避免与旧 port 的 SESSION_STOP 拆除流程竞态导致新会话被误判 busy。
-        addLog("同标签页方案切换，接管 ASR 会话");
-        activePort = null;
-        activeScheme = null;
-        activeTabId = null;
-        sessionConfig = null;
-        await stopAsrSession("mode-switch");
-      }
-      // 方案3：宽限期内不同标签页接入时销毁旧会话重建，
-      // 避免新页面复用旧页面的 WS/engine 流导致时间轴串扰。
-      if (!activePort && activeScheme && sessionConfig
-          && activeTabId !== null && port.sender?.tab?.id !== undefined
-          && port.sender?.tab?.id !== activeTabId) {
-        clearPortGrace();
-        addLog("宽限期内其他标签页接管，重建 ASR 会话");
-        await stopAsrSession("port-replaced").finally(() => {
-          activeScheme = null;
-          activeTabId = null;
-          sessionConfig = null;
-        });
-      }
-      activeScheme = scheme;
-      activePort = port;
-      activeTabId = port.sender?.tab?.id ?? null;
-      const sampleRate = Number(message.sampleRate) || 16000;
-      sessionConfig = {
-        scheme,
-        sampleRate,
-        tabId: activeTabId,
-        correction: message.correction === true,
-        settings: chrome.storage.local.get("asrMode"),
-      };
-      stats[scheme] = { chunks: 0, bytes: 0 };
-      asrMap = {};
-      asrTexts = [];
-      try {
-        await ensureWS(sessionConfig);
-        addLog(`${scheme} 会话开启，输入采样率 ${sampleRate}Hz`);
-      } catch (error) {
-        addLog(`${scheme} 会话启动失败: ${error.message || error}`);
-        if (activePort === port) setAsrState("error", `ASR 启动失败：${error.message || error}`);
-      }
-    });
-    return;
-  }
-
-  if (message.type === "pcm") {
-    if (activePort !== port || activeScheme !== scheme || !sessionConfig) return;
-    if (!pcmReady || !ws || ws.readyState !== WebSocket.OPEN) return;
-    const reportedRate = Number(message.sampleRate);
-    if (reportedRate >= 8000 && reportedRate <= 192000 && reportedRate !== sessionConfig.sampleRate) {
-      sessionConfig.sampleRate = reportedRate;
-      addLog(`检测到输入采样率变化：${reportedRate}Hz`);
-    }
-    const buffer = b64ToBuf(message.b64);
-    stats[scheme].chunks += 1;
-    stats[scheme].bytes += buffer.byteLength;
-    const meta = Number.isFinite(Number(message.videoEnd)) ? {
-      type: "audio.meta",
-      videoStart: Number(message.videoStart),
-      videoEnd: Number(message.videoEnd),
-      captureWallMs: Number(message.captureWallMs),
-      sampleRate: Number(message.sampleRate),
-    } : null;
-    if (sessionConfig.sampleRate !== pcmSampleRate) {
-      wsSendJson({ type: "session.config", sampleRate: sessionConfig.sampleRate });
-      pcmSampleRate = sessionConfig.sampleRate;
-    }
-    if (meta) wsSendJson(meta);
-    ws.send(buffer);
-    /* Legacy reconnect trigger removed with browser-side PCM queue.
-    if (false) {
-      if (asrState !== "connecting" && (!ws || ws.readyState === WebSocket.CLOSED)) {
-        ensureWS(sessionConfig).catch((error) => {
-          addLog(`ASR 重连触发失败: ${error.message || error}`);
-          scheduleReconnect();
-        });
-      }
-    }
-    */
-    return;
-  }
-
-  if (message.type === "SESSION_RESTART") {
-    if (activePort === port && activeScheme === scheme) {
-      await serializeSessionOp(() => activePort === port ? restartAsrSession() : Promise.resolve());
-    }
-    return;
-  }
-
-  if (message.type === "SESSION_STOP" && activePort === port && activeScheme === scheme) {
-    // 立即释放会话引用（新 SESSION_START 可马上接管），真正的拆除在串行队列中完成
-    activeScheme = null;
-    activePort = null;
-    activeTabId = null;
-    sessionConfig = null;
-    await serializeSessionOp(() => stopAsrSession("client-stop"));
-  }
 }
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -1061,25 +505,9 @@ chrome.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => handleRealtimeTalkPortDisconnect(port));
     return;
   }
-  if (port.name !== "pcm-A") return;
-  const scheme = "A";
-  port.onMessage.addListener((message) => {
-    handlePortMessage(port, scheme, message).catch((error) => {
-      addLog(`${scheme} 消息处理失败: ${error.message || error}`);
-    });
-  });
-  port.onDisconnect.addListener(() => {
-    if (activePort !== port) return;
-    // 页面刷新保持现有宽限期复用逻辑。只有手动字幕刷新发送 forceNew
-    // 时才强制关闭旧 ASR WS。
-    activePort = null;
-    if (!activeScheme) return;
-    addLog(`端口断开，${PORT_GRACE_MS / 1000}s 宽限期内保持 ASR 会话等待重连`);
-    expireSessionAfterGrace();
-  });
 });
 
-// ---------- offscreen 文档（内置方案的识别 Worker 运行在这里） ----------
+// ---------- offscreen 文档（TinyASR 识别 Worker 运行在这里，由 content 经 ENSURE_OFFSCREEN 唤醒） ----------
 let offscreenCreation;
 
 async function ensureOffscreen() {
@@ -1100,7 +528,7 @@ async function createOffscreen() {
     // BLOBS：worker 确实在处理 PCM ArrayBuffer（真实理由，无活跃性校验）；
     // AUDIO_PLAYBACK 由 offscreen 内静音 oscillator 维持真实性
     reasons: ["BLOBS", "AUDIO_PLAYBACK"],
-    justification: "处理音频 PCM 二进制数据并运行本地流式识别 Worker（内置方案数据面）",
+    justification: "处理音频 PCM 二进制数据并运行本地流式识别 Worker（TinyASR 数据面）",
   });
 }
 
@@ -1440,7 +868,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   if (message.type === "A_LOG") {
     addLog(message.msg || "");
-    if (message.tabId) sendToTab(message.tabId, { type: "ASR_STATUS", state: "info", text: message.msg || "" });
     return false;
   }
 
@@ -1511,7 +938,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "ENSURE_OFFSCREEN") {
-    // 内置方案数据面直连 offscreen 前置条件：offscreen 只能由 SW 创建
+    // TinyASR 数据面直连 offscreen 前置条件：offscreen 只能由 SW 创建
     ensureOffscreen()
       .then(() => sendResponse({ ok: true }))
       .catch((error) => sendResponse({ ok: false, error: error.message || String(error) }));
@@ -1519,41 +946,28 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === "GET_STATUS") {
+    // 字幕 ASR 已迁到 offscreen 直连（不经后台），这里只回报日志与口语练习状态
     sendResponse({
-      stats,
       logs: logs.slice(-40),
-      asrTexts: asrTexts.slice(-12),
-      asrUrl: wsUrl || DEFAULT_ASR_WS,
-      asrState,
-      activeScheme,
-      activeTabId,
-      activeAsrSessionId,
+      autoScrollEnabled,
       realtimeTalkActiveTabId,
       realtimeTalkSessionId,
-      autoScrollEnabled,
     });
     return true;
   }
 
   if (message.type === "SET_AUTOSCROLL") {
     autoScrollEnabled = message.enabled !== false;
-    if (activeTabId !== null) {
-      sendToTab(activeTabId, { type: "ASR_AUTOSCROLL", enabled: autoScrollEnabled });
-    }
-    return false;
-  }
-
-  if (message.type === "SET_ASR") {
-    chrome.storage.local.set({ asrUrl: String(message.url || "").trim() });
-    addLog(`ASR 端点已设置: ${message.url}（下次会话生效）`);
+    // 转发给当前活动标签页的 content script（悬浮窗自动滚动按钮状态同步）
+    chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+      const tab = tabs[0];
+      if (tab?.id) sendToTab(tab.id, { type: "ASR_AUTOSCROLL", enabled: autoScrollEnabled });
+    });
     return false;
   }
 
   if (message.type === "CLEAR_ALL") {
-    stats = { A: { chunks: 0, bytes: 0 }, B: { chunks: 0, bytes: 0 } };
     logs = [];
-    asrTexts = [];
-    asrMap = {};
     addLog("统计已清空");
     return false;
   }
@@ -1561,4 +975,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
-addLog(`后台就绪。ASR 默认端点: ${DEFAULT_ASR_WS}`);
+addLog("后台就绪");

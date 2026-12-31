@@ -8,15 +8,14 @@ function send(msg) {
 }
 
 const SELECT_ICON_SVGS = {
-  local: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="4"></rect><path d="M8 9h8M8 12h5M8 15h3M9 4V2M15 4V2M9 22v-2M15 22v-2M4 9H2M4 15H2M22 9h-2M22 15h-2"></path></svg>',
-  ws: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.3 14.7 7.2 16.8a3.2 3.2 0 0 1-4.5-4.5l3.1-3.1a3.2 3.2 0 0 1 4.5 0"></path><path d="m14.7 9.3 2.1-2.1a3.2 3.2 0 0 1 4.5 4.5l-3.1 3.1a3.2 3.2 0 0 1-4.5 0"></path><path d="m8.5 15.5 7-7"></path></svg>',
   web: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="3"></rect><text x="12" y="14.5" text-anchor="middle">CC</text></svg>',
+  tinyasr: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"></path></svg>',
   "qwen-audio-3.1-realtime-flash": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 13V11M8 17V7M12 20V4M16 17V7M20 13v-2"></path></svg>',
   "qwen-free": '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h4l2 5-2.5 1.5a11 11 0 0 0 5 5L15 13l5 2v4a2 2 0 0 1-2 2A16 16 0 0 1 3 6a2 2 0 0 1 2-2Z"></path></svg>',
 };
 
 function getSelectIcon(value) {
-  return SELECT_ICON_SVGS[value] || SELECT_ICON_SVGS.local;
+  return SELECT_ICON_SVGS[value] || SELECT_ICON_SVGS.tinyasr;
 }
 
 // 原生 select 的展开列表由操作系统绘制，无法稳定控制圆角、阴影和选中态。
@@ -54,8 +53,8 @@ function enhanceSelect(select) {
     item.innerHTML = `<span class="select-option-icon">${getSelectIcon(option.value)}</span><span class="select-option-label"></span>`;
     item.querySelector(".select-option-label").textContent = option.textContent;
     item.addEventListener("click", () => {
-      // 同值也派发 change：storage 里没有 rtMode 时（首次安装 / 换 ID 后清空），下拉框默认显示“内置模型”
-      // 但页面并没有在跑任何方案，此时再点同一项必须能启动它，不能因为“值没变”被吞掉。
+      // 同值也派发 change：storage 里没有 rtMode 时（首次安装 / 换 ID 后清空），下拉框默认显示"TinyASR"
+      // 但页面并没有在跑任何方案，此时再点同一项必须能启动它，不能因为"值没变"被吞掉。
       select.value = option.value;
       select.dispatchEvent(new Event("change", { bubbles: true }));
       close();

@@ -30,6 +30,7 @@ env/
 
 # Local ASR runtime data
 ASR/
+ASRmodels/
 
 # Browser-extension/build artifacts
 node_modules/

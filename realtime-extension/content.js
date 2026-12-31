@@ -1,6 +1,6 @@
 // 页面内旁路录音（非 tabCapture）+ 悬浮透明字幕窗
 // 录音：找到主 <video> -> captureStream() -> AudioWorklet(实际采样率) -> PCM16
-//      -> base64 过 port -> 后台 WS 直连 ASR（Moonshine）
+//      -> base64 过 port -> offscreen 直连 TinyASR Worker 本地识别
 // 显示：Voxelyre 在页面右下角注入半透明悬浮窗，
 //      partial 行内替换更新（不重复堆叠），final 定稿高亮
 
@@ -63,7 +63,7 @@ let webLastHref = location.href;  // SPA 路由变化检测
 let webButtonState = null;        // 当前站点字幕按钮/字幕轨道状态
 let youtubeEnableTimer = null;
 let youtubeEnableAttempts = 0;
-// 三方案互斥：null（未启动）| "local"（内置模型）| "ws"（远程ASR）| "web"（网站字幕劫持）
+// 两方案互斥：null（未启动）| "tinyasr"（TinyASR 本地识别）| "web"（网站字幕劫持）
 // 切换方案时中断当前方案并清空全部字幕，不保留历史记录。
 let currentMode = null;
 
@@ -1660,10 +1660,8 @@ async function resumeRealtimeFromFloatingBall(persist = true) {
   }
   overlaySuppressed = false;
   injectOverlay();
-  const saved = await chrome.storage.local.get(["rtMode", "asrMode"]).catch(() => ({}));
-  const mode = ["local", "ws", "web"].includes(saved.rtMode)
-    ? saved.rtMode
-    : saved.asrMode === "local" ? "local" : saved.asrMode === "websocket" ? "ws" : null;
+  const saved = await chrome.storage.local.get(["rtMode"]).catch(() => ({}));
+  const mode = normalizeRtMode(saved.rtMode);
   if (mode) await activateMode(mode);
   else setStatus("请选择识别方案");
   updateFloatingBallState();
@@ -2089,47 +2087,45 @@ function renderSubtitle(j) {
   const timeEl = line.querySelector(".rt-time");
   if (timeEl.textContent !== formatTime(startSec)) timeEl.textContent = formatTime(startSec);
   // 未定稿 "…"；第一遍实时结果（尚未修正）"↻"；修正后（或回放已修正的记录）才是 "✓"
-  // 内置模型只在本机识别、没有第二遍修正，定稿即最终结果，直接显示 "✓"；
+  // TinyASR 的 commit 是二遍修正后的定稿（带标点/大小写），定稿即最终结果，直接显示 "✓"；
   // 网站字幕是现成的文本，不存在修正，同样直接显示 "✓"
-  const isCorrected = isRevision || Boolean(j.revised) || ((currentMode === "local" || currentMode === "web") && isFinal);
+  const isCorrected = isRevision || Boolean(j.revised) || ((currentMode === "tinyasr" || currentMode === "web") && isFinal);
   const prefix = isCorrected ? "✓ " : (isFinal ? "↻ " : "… ");
   const fullText = j.text || "";
   const textEl = line.querySelector(".rt-text");
-  if (isFinal) {
-    // 定稿字幕：逐词渲染为可点击的查询标签，点击某个词即以该词查询数据库（接口暂定）
-    const tokenKey = prefix + fullText;
-    if (line.dataset.tokenized !== tokenKey) {
-      line.dataset.tokenized = tokenKey;
-      textEl.textContent = "";
-      textEl.appendChild(document.createTextNode(prefix));
-      for (const part of fullText.split(/(\s+)/)) {
-        if (!part) continue;
-        if (/^\s+$/.test(part)) {
-          textEl.appendChild(document.createTextNode(part));
-          continue;
-        }
-        const wordTag = document.createElement("span");
-        wordTag.className = "rt-word";
-        wordTag.textContent = part;
-        const normalizedWord = part.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "") || part;
-        wordTag.__subtitleWord = {
-          segmentId: j.segmentId,
-          word: normalizedWord,
-          text: fullText,
-          start: startSec,
-          end: Number(line.dataset.end),
-        };
-        wordTag.title = "单击查询并选中；按住左键拖动可选择多个词（可跨相邻两句）";
-        wordTag.addEventListener("click", (e) => {
-          e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
-          if (Date.now() < suppressWordClickUntil) return;
-          queryWordTag(wordTag);
-        });
-        textEl.appendChild(wordTag);
+  // 定稿（✓）与未定稿（…/↻）都逐词渲染为可点击的查询标签：partial 行与定稿行
+  // 支持完全相同的操作（单击查词、拖动选词、AI 讲解）。流式更新时文本变化会
+  // 触发按 tokenized 键整体重建，成本与原先写纯文本相当。
+  const tokenKey = prefix + fullText;
+  if (line.dataset.tokenized !== tokenKey) {
+    line.dataset.tokenized = tokenKey;
+    textEl.textContent = "";
+    textEl.appendChild(document.createTextNode(prefix));
+    for (const part of fullText.split(/(\s+)/)) {
+      if (!part) continue;
+      if (/^\s+$/.test(part)) {
+        textEl.appendChild(document.createTextNode(part));
+        continue;
       }
+      const wordTag = document.createElement("span");
+      wordTag.className = "rt-word";
+      wordTag.textContent = part;
+      const normalizedWord = part.replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, "") || part;
+      wordTag.__subtitleWord = {
+        segmentId: j.segmentId,
+        word: normalizedWord,
+        text: fullText,
+        start: startSec,
+        end: Number(line.dataset.end),
+      };
+      wordTag.title = "单击查询并选中；按住左键拖动可选择多个词（可跨相邻两句）";
+      wordTag.addEventListener("click", (e) => {
+        e.stopPropagation(); // 点击词汇触发查询，不触发整行跳转
+        if (Date.now() < suppressWordClickUntil) return;
+        queryWordTag(wordTag);
+      });
+      textEl.appendChild(wordTag);
     }
-  } else {
-    textEl.textContent = prefix + fullText;
   }
   if (isRevision && !j.replay) updateTranscriptRecordText(j, startSec);
   if (isFinal && !j.replay) appendTranscriptRecord(j, startSec, Number(line.dataset.end));
@@ -2548,9 +2544,17 @@ function tryLoadWebSubtitles() {
   });
 }
 
-// ---------- 三方案（内置模型 / 远程WS / 网站字幕）互斥切换 ----------
+// ---------- 两方案（TinyASR / 网站字幕）互斥切换 ----------
 function isAsrMode(mode) {
-  return mode === "local" || mode === "ws";
+  return mode === "tinyasr";
+}
+
+// 存储迁移：旧版本 rtMode 存的是 "local"（内置 zipformer）/"ws"（远程 WS），
+// 两个方案已删除，读取时统一归一到 TinyASR。
+function normalizeRtMode(value) {
+  if (value === "tinyasr" || value === "web") return value;
+  if (value === "local" || value === "ws") return "tinyasr";
+  return null;
 }
 
 // 悬浮窗自动滚动按钮状态同步（方案切换时默认重新开启自动滚动）
@@ -2770,8 +2774,8 @@ function refreshSubtitleWindow() {
     if (recording) stopCapture();
     setStatus(`字幕窗口已刷新，从 ${formatTime(currentTime)} 重新识别…`);
     setTimeout(() => {
-      // 手动刷新是显式接管请求：startCapture(false) 会重置 autoStartEnabled 并以
-      // forceNew 抢占其他标签页持有的 ASR 会话，不能被 busy 时置位的 autoStartEnabled=false 拦截。
+      // 手动刷新是显式接管请求：startCapture(false) 会重置 autoStartEnabled，
+      // 不能被 busy 时置位的 autoStartEnabled=false 拦截。
       if (!isAsrMode(currentMode)) return;
       startCapture(false);
     }, 0);
@@ -2779,11 +2783,12 @@ function refreshSubtitleWindow() {
   }
 
   // busy 被拒后 currentMode 已被清空，直接落到这里会让刷新按钮变成空操作：
-  // 其他标签页的 WS 不受影响、本页也不会重建会话。手动刷新应重新激活上次方案，
-  // 经 activateMode -> startCapture(false) 以 forceNew 强制接管。
+  // 其他标签页的会话不受影响、本页也不会重建会话。手动刷新应重新激活上次方案，
+  // 经 activateMode -> startCapture(false) 重新接管采集。
   if (!currentMode) {
     chrome.storage.local.get("rtMode").then((saved) => {
-      if (saved.rtMode) activateMode(saved.rtMode);
+      const mode = normalizeRtMode(saved.rtMode);
+      if (mode) activateMode(mode);
       else setStatus("字幕窗口已刷新");
     }).catch(() => setStatus("字幕窗口已刷新"));
     return;
@@ -2808,12 +2813,12 @@ function interruptCurrentMode() {
 }
 
 // 切换方案：中断旧方案 -> 清空字幕 -> 默认开自动滚动 -> 启动新方案。
-// 注意：重复点击同一方案不重启、不清空（内置模型首次加载需数秒，
+// 注意：重复点击同一方案不重启、不清空（TinyASR 首次加载模型需数秒，
 // 误触重开会导致字幕记录被清空）。
-// automatic=true 表示页面加载/自动恢复场景：不携带 forceNew，busy 时只提示被占用；
+// automatic=true 表示页面加载/自动恢复场景：busy 时只提示被占用；
 // 手动入口（方案按钮、悬浮球恢复、字幕刷新按钮）保持 automatic=false，可强制接管。
 async function activateMode(mode, automatic = false) {
-  if (mode !== "local" && mode !== "ws" && mode !== "web") return;
+  if (mode !== "tinyasr" && mode !== "web") return;
   // rtMode 只表示用户选择的方案，持久化后刷新页面继续使用该方案；
   // 当前是否正在采集由 currentMode/recording 表示，不再通过删除 rtMode 表示停止。
   chrome.storage.local.set({ rtMode: mode }).catch(() => {});
@@ -2831,8 +2836,7 @@ async function activateMode(mode, automatic = false) {
     tryLoadWebSubtitles();
     return;
   }
-  // ASR 两方案共用采集管线，由 storage.asrMode 决定后台连接内置 Worker 还是远程 WS
-  await chrome.storage.local.set({ asrMode: mode === "local" ? "local" : "websocket" });
+  // TinyASR：数据面直连 offscreen 里的识别 Worker（不经 background）
   autoStartEnabled = true;
   startCapture(automatic);
 }
@@ -3132,28 +3136,26 @@ function i16ToB64(i16) {
   return btoa(s);
 }
 
-// 内置方案直连通道：worker 事件经 offscreen port 直达（不经 background broadcast）
+// TinyASR 直连通道：worker 事件经 offscreen port 直达（不经 background）
 function onLocalAsrPortMessage(data) {
   if (!data || !data.event) return;
   const ev = data.event;
   if (ev.type === "subtitle.partial" || ev.type === "subtitle.final" || ev.type === "subtitle.revise") {
-    // 内置模型只在本机识别，字幕统一输出小写
-    const text = ev.text ? ev.text.toLowerCase() : ev.text;
-    if (!waitingForSessionRestart) renderSubtitle(text ? { ...ev, text } : ev);
+    if (!waitingForSessionRestart) renderSubtitle(ev);
   } else if (ev.type === "session.ready") {
     // #region debug-point direct-ready
     dbg("direct-ready", { waitingRestart: waitingForSessionRestart, restartBuffered: restartBuffer.length, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)) });
     // #endregion
-    setStatus(`内置 ASR 运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
+    setStatus(`TinyASR 运行中 输入 ${ev.inputSampleRate || "?"}Hz`);
     if (recording && waitingForSessionRestart) completeRecognitionRestart();
   } else if (ev.type === "asr.gap") {
-    setStatus(`内置 ASR：当前 stream 已丢弃 ${(Number(ev.droppedAudioSeconds || 0)).toFixed(1)}s 旧 PCM，继续识别`);
+    setStatus(`TinyASR：积压 PCM 超限，已丢弃 ${(Number(ev.droppedAudioSeconds || 0)).toFixed(1)}s 旧音频，继续识别`);
   } else if (ev.type === "asr.state") {
-    setStatus(`内置 ASR：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
+    setStatus(`TinyASR：${ev.state}${ev.detail ? ` (${ev.detail})` : ""}`);
   } else if (ev.type === "asr.latency") {
-    setStatus(`内置 ASR：音频 ${Number(ev.inputAudioSeconds || 0).toFixed(0)}s · 识别积压 ${Number(ev.transcriptBacklogMs || 0).toFixed(0)}ms`);
+    setStatus(`TinyASR：音频 ${Number(ev.inputAudioSeconds || 0).toFixed(0)}s · 识别积压 ${Number(ev.transcriptBacklogMs || 0).toFixed(0)}ms`);
   } else if (ev.type === "error") {
-    setStatus(`内置 ASR 错误：${ev.error || "未知"}`);
+    setStatus(`TinyASR 错误：${ev.error || "未知"}`);
   }
 }
 
@@ -3228,37 +3230,28 @@ async function startCapture(automatic = false) {
     silentGain = actx.createGain();
     silentGain.gain.value = 0;
 
-    // 内置方案数据面直连 offscreen（绕过 SW 的 30s 回收）；WS 方案仍走 background。
+    // TinyASR 数据面直连 offscreen（绕过 SW 的 30s 回收）。
     // createDocument resolve 时 offscreen 脚本可能尚未执行，必须 ping-pong 确认
     // host.js 的 pcm-local onConnect 已就绪，否则 port 建立后无消费者、会话静默丢失。
-    if (currentMode === "local") {
-      setStatus("正在唤醒本地识别服务…");
-      for (let attempt = 0; attempt < 10; attempt += 1) {
-        try { await chrome.runtime.sendMessage({ type: "ENSURE_OFFSCREEN" }); } catch (_e) {}
-        const pong = await chrome.runtime.sendMessage({ type: "OFFSCREEN_PING" }).catch(() => null);
-        if (pong?.ok) break;
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
+    setStatus("正在唤醒本地识别服务…");
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      try { await chrome.runtime.sendMessage({ type: "ENSURE_OFFSCREEN" }); } catch (_e) {}
+      const pong = await chrome.runtime.sendMessage({ type: "OFFSCREEN_PING" }).catch(() => null);
+      if (pong?.ok) break;
+      await new Promise((resolve) => setTimeout(resolve, 300));
     }
-    port = chrome.runtime.connect({ name: currentMode === "local" ? "pcm-local" : "pcm-A" });
+    port = chrome.runtime.connect({ name: "pcm-local" });
     port.onDisconnect.addListener(() => {
       if (recording) {
-        setStatus("后台连接断开");
+        setStatus("本地识别连接断开");
         stopCapture();
       }
     });
-    if (currentMode === "local") {
-      port.onMessage.addListener(onLocalAsrPortMessage);
-    }
+    port.onMessage.addListener(onLocalAsrPortMessage);
     port.postMessage({
       type: "SESSION_START",
       scheme: "A",
       sampleRate: ASR_SAMPLE_RATE,
-      correction: currentMode === "ws",
-      // A manual start is an explicit takeover request. Automatic recovery
-      // must not steal another tab's active ASR connection.
-      // 仅手动点击字幕刷新时强制接管。页面自动恢复继续复用原方案。
-      forceNew: currentMode === "ws" && !automatic,
     });
 
     recording = true;
@@ -3401,7 +3394,7 @@ function resumeAfterReplayIfNeeded() {
   if (currentTime < replayBoundary) return;
   // 回看期间未向 ASR 发送任何音频，引擎状态仍停留在边界处，
   // 越界后的音频与旧流天然连续：无需重置流/重建连接，直接恢复喂数，
-  // 同时保留 Moonshine 的滑动上下文（精度更好、零音频丢失）。
+  // 识别上下文零丢失。
   setStatus(`回放到达识别边界 current=${currentTime.toFixed(2)} boundary=${replayBoundary.toFixed(2)}，继续原流识别`);
   replayBoundary = null;
   pausedRecog = false;
@@ -3520,7 +3513,7 @@ function stopCapture() {
 
 // ---------- 消息 ----------
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // popup 方案控制入口（三方案切换已迁移到扩展弹窗界面）
+  // popup 方案控制入口（方案切换已迁移到扩展弹窗界面）
   if (msg.type === "ACTIVATE_MODE") {
     void activateMode(msg.mode);
     sendResponse({ ok: true });
@@ -3532,6 +3525,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return false;
   }
   if (msg.type === "GET_RT_STATE") {
+    // 回报用户视角的方案：currentMode 即 "tinyasr"/"web"/null
     sendResponse({ mode: currentMode, recording: recording, enabled: extensionEnabled, suspended: overlaySuppressed, autoScrollEnabled: autoScrollEnabled, webButtonState });
     return false;
   }
@@ -3539,14 +3533,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     void setExtensionEnabled(msg.enabled !== false).then(sendResponse);
     return true;
   }
-  if (msg.type === "SUBTITLE") {
-    // Moonshine lines arrive with real case and punctuation; worker output is
-    // uppercase-only, hence lowercased.
-    const line = msg.line && msg.line.source === "moonshine"
-      ? msg.line
-      : (msg.line && msg.line.text ? { ...msg.line, text: msg.line.text.toLowerCase() } : msg.line);
-    if (!waitingForSessionRestart) renderSubtitle(line);
-  } else if (msg.type === "SUBTITLE_DOC") {
+  if (msg.type === "SUBTITLE_DOC") {
     // 后台代抓网站字幕的回推结果：唤醒对应等待者
     const record = pendingSubtitleFetches.get(msg.url);
     if (record) {
@@ -3555,44 +3542,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         waiter({ ok: Boolean(msg.ok), body: msg.body, error: msg.error });
       }
     }
-  } else if (msg.type === "ASR_STATUS") {
-    // 状态行只显示用户可感知的会话状态（被占用/被接管/错误/重连/重置）。
-    // worker IP、WS URL、采样率、延迟与修正队列等诊断细节只进后台日志，不再刷面板状态行。
-    if (["busy", "stopped", "error", "reconnecting", "session-reset", "asr-gap"].includes(msg.state)) {
-      setStatus(msg.text);
-    }
-    if (msg.state === "running" && recording && waitingForSessionRestart) {
-      completeRecognitionRestart();
-    }
-    if (msg.state === "busy") {
-      autoStartEnabled = false;
-      if (recording) stopCapture();
-      currentMode = null;
-    }
-    if (msg.state === "stopped") freezeOpenPartials();
-    // 流重置被服务端拒绝（如同一条 WS 上重复 session.start）：等不到 session-reset，
-    // 等待期内所有音频都只会进缓冲、不再送识别。改为整条采集链路重建。
-    if (msg.state === "error" && recording && waitingForSessionRestart) {
-      restartRecognitionFromCurrentTime("ASR 流重置失败，重建采集");
-    }
-    if (msg.state === "session-reset" && recording) {
-      if (waitingForSessionRestart) {
-        completeRecognitionRestart();
-      } else {
-        // 非预期重建（错误重连等）：ASR 音频秒已归零，重锚时间轴并补发缓冲；
-        // 保留已定稿历史行，仅丢弃未定稿 partial。
-        // #region debug-point unexpected-reset
-        dbg("unexpected-reset", { key: subtitleSessionKey, videoTime: Number((videoEl?.currentTime || 0).toFixed(2)), restartBuffered: restartBuffer.length, text: msg.text });
-        // #endregion
-        beginRecognitionSession();
-        flushRestartBuffer();
-      }
-    }
-  } else if (msg.type === "START_A") {
-    // popup 触发：按当前 storage 中的 ASR 模式（内置/WS）启动方案
-    chrome.storage.local.get("asrMode").then((r) => {
-      activateMode(r.asrMode === "local" ? "local" : "ws");
-    });
   } else if (msg.type === "ASR_AUTOSCROLL") {
     autoScrollEnabled = msg.enabled !== false;
     const button = panel?.querySelector(".rt-autoscroll");
@@ -3630,9 +3579,9 @@ chrome.storage.local.get({ rtExtensionEnabled: true, rtMode: null, rtOverlaySusp
     return;
   }
   injectOverlay();
-  // 页面加载自动恢复：automatic=true，不 forceNew——busy 时提示被占用，
-  // 空闲时才建 WS；强制接管只留给手动刷新按钮/方案按钮。
-  if (saved.rtMode && !currentMode) activateMode(saved.rtMode, true);
+  // 页面加载自动恢复：automatic=true——busy 时提示被占用；强制接管只留给手动刷新按钮/方案按钮。
+  const restoredMode = normalizeRtMode(saved.rtMode);
+  if (restoredMode && !currentMode) activateMode(restoredMode, true);
 }).catch(() => {});
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== "local") return;
