@@ -1,6 +1,6 @@
 // 内置 ASR Worker：TinyASR 引擎（Telegram 开源，WASM 本地流式识别）。
 // 分句、端点检测、二遍修正全在库内完成；模型懒加载并常驻内存。
-import * as tinyasr from "./tinyasr/engine.js?v=5";
+import * as tinyasr from "./tinyasr/engine.js?v=7";
 
 const states = new Map();
 const queues = new Map();
@@ -117,7 +117,7 @@ async function tinyStart(session, control) {
     lastLatency: -1, lastPassMs: 0, passCount: 0, lastEventEnd: 0, lastEventTime: 0, eventCount: 0,
   };
   states.set(session, state);
-  emit(session, { type: "session.ready", sampleRate: 16000, inputSampleRate: state.rate, build: "v4" });
+  emit(session, { type: "session.ready", sampleRate: 16000, inputSampleRate: state.rate, build: "v6" });
 }
 // 把 f32 采样送入 TinyASR 会话并处理事件；返回 push 耗时
 function tinyPush(state, samples) {

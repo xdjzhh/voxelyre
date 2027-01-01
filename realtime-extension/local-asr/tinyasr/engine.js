@@ -1,7 +1,8 @@
 // TinyASR（Telegram 开源，GPL-3.0）WebAssembly 引擎封装。
 // 官方 wasm 导出的是纯 C ABI（无 wasm-bindgen 胶水），JS 侧需自己完成：
 //   1. 实例化（单线程版：扩展页面没有 crossOriginIsolated，拿不到 SharedArrayBuffer，
-//      官方的多线程 helper 在这里不可用；单线程 ~65× 实时，字幕场景绰绰有余）
+//      官方的多线程 helper 在这里不可用。注意官方 README 的 ~65× 实时是 M5 Pro 上 file 模式的
+//      数字；流式 session 按设计会用满 CPU 预算刷新 partial，普通桌面 CPU 上只有 1–2× 实时余量）
 //   2. 内存分配/释放（tinyasr_alloc / tinyasr_dealloc）
 //   3. 资源加载：模型 .tzf.gz、Silero VAD .onnx.gz、tinypar 段落模型 .tpar.gz
 //      均以 gzip 形式随扩展分发，首次使用时用 DecompressionStream 解压
@@ -67,7 +68,12 @@ let para = null;        // tinypar 字节（可选，缺失不影响识别）
 let model = 0;          // tinyasr_models 指针
 let modelPromise = null;
 let curPack = null;     // 当前已加载的语言包名
-const BEAM = 1;         // 二遍全上下文 beam 宽度（官方 demo 同值；4 更准但 wasm 慢 ~20%）
+const BEAM = 4;         // 二遍全上下文 beam 宽度：库默认值 4（流式文本恒为 greedy）。官方 demo 用 1 换
+                        // 速度（4 慢 ~20%），字幕场景精度优先。
+// 库的低负载模式（tinyasr_session_new 第 5 参）。i7-12700 实测流式 session RTF 0.75→0.42，定稿文本逐字节
+// 不变：句中实时刷新间隔 0.32s→0.64s 且改用 greedy；重解码占空比上限 1/3→1/4；端点检测只在停顿
+// 0.48s 时查一次、只看最近 10s。句子定稿与 finish 的 pass 仍用完整 BEAM。
+const LOW_CPU = 1;
 
 // 语言包网关：走云端域名（voxelyre.com 经 frp 隧道回落到本机 docker 网关），
 // 扩展分发到其他机器后也能装语言包；127.0.0.1:8765 只在本机可达。
@@ -203,7 +209,7 @@ function sessionNew(lang = "en") {
   const l = put(new TextEncoder().encode(lang + "\0"));
   const err = x.tinyasr_alloc(512);
   mem()[err] = 0;
-  const s = x.tinyasr_session_new(model, l[0], x.tinyasr_clock(), BEAM, 0, err, 512);
+  const s = x.tinyasr_session_new(model, l[0], x.tinyasr_clock(), BEAM, LOW_CPU, err, 512);
   free(l);
   const e = str(err);
   x.tinyasr_dealloc(err, 512);

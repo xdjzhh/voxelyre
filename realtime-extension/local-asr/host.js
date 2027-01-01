@@ -8,7 +8,7 @@ const localPorts = new Map();
 function ensureLocalWorker() {
   if (localWorker) return localWorker;
   // Chrome 对 chrome-extension:// 资源有磁盘缓存且扩展重载不失效：改动后用查询参数换新 URL 强制加载新代码
-  const worker = new Worker(chrome.runtime.getURL("local-asr/worker.js?v=3"), { type: "module" });
+  const worker = new Worker(chrome.runtime.getURL("local-asr/worker.js?v=5"), { type: "module" });
   localWorker = worker;
   worker.onmessage = ({ data }) => localPorts.get(data.session)?.postMessage(data);
   worker.onerror = (error) => {
